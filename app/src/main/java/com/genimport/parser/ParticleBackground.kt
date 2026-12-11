@@ -36,6 +36,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -123,10 +124,21 @@ fun Modifier.trackParticleTouches(state: ParticleTouchState): Modifier =
 private const val SHAKE_THRESHOLD = 6.5f
 
 /**
- * Состояние акселерометра: низкочастотный наклон + импульс встряхивания.
- * Поля volatile, так как колбэк сенсора работает в отдельном потоке.
+ * Калибровка «антигравитации»: сырой акселерометр содержит постоянные 9.8 м/с²,
+ * поэтому базовый вектор (baseX, baseY) запоминается при первом событии и при
+ * каждом ON_RESUME. Для дрейфа используется только отклонение raw - base,
+ * а база мягко догоняет сырые показания low-pass фильтром 0.985 / 0.015.
  */
 private class SensorDrift {
+    @Volatile
+    var baseX = 0f
+
+    @Volatile
+    var baseY = 0f
+
+    @Volatile
+    var calibrated = false
+
     @Volatile
     var tiltX = 0f
 
@@ -136,9 +148,28 @@ private class SensorDrift {
     @Volatile
     var impulse = 0f
 
+    /** Вызывается на ON_RESUME: следующий отсчёт сенсора станет новой точкой покоя. */
+    fun resetCalibration() {
+        calibrated = false
+        baseX = 0f
+        baseY = 0f
+        tiltX = 0f
+        tiltY = 0f
+        impulse = 0f
+    }
+
     fun onAcceleration(x: Float, y: Float, z: Float) {
-        tiltX = tiltX * 0.9f + x * 0.1f
-        tiltY = tiltY * 0.9f + y * 0.1f
+        if (!calibrated) {
+            baseX = x
+            baseY = y
+            calibrated = true
+        } else {
+            baseX = baseX * 0.985f + x * 0.015f
+            baseY = baseY * 0.985f + y * 0.015f
+        }
+        tiltX = x - baseX
+        tiltY = y - baseY
+
         val magnitude = sqrt(x * x + y * y + z * z)
         val delta = abs(magnitude - SensorManager.GRAVITY_EARTH)
         if (delta > SHAKE_THRESHOLD) {
@@ -152,8 +183,15 @@ private class SensorDrift {
     }
 }
 
-/** Поле из 38 микрочастиц с параллакс-слоями и линиями связи. */
-private class ParticleField(private val count: Int) {
+/**
+ * Замкнутое поле из 38 микрочастиц: параллакс-слои, броуновский дрейф,
+ * упругие границы экрана без телепортации и линии связи между соседями.
+ */
+private class ParticleField(
+    private val count: Int,
+    private val minRadiusPx: Float,
+    private val maxRadiusPx: Float
+) {
 
     private class Dot(
         var x: Float,
@@ -162,7 +200,10 @@ private class ParticleField(private val count: Int) {
         var vy: Float,
         val radius: Float,
         val depth: Float,
-        val alpha: Float
+        val alpha: Float,
+        val seed: Float,
+        val freqX: Float,
+        val freqY: Float
     )
 
     private val random = Random(0x5A17C1EL)
@@ -176,16 +217,22 @@ private class ParticleField(private val count: Int) {
             width = newWidth
             height = newHeight
             repeat(count) {
-                val depth = 0.25f + random.nextFloat() * 0.75f
+                val depth = random.nextFloat()
+                val radius = minRadiusPx + depth * (maxRadiusPx - minRadiusPx)
+                val spanX = (newWidth - 2f * radius).coerceAtLeast(1f)
+                val spanY = (newHeight - 2f * radius).coerceAtLeast(1f)
                 dots.add(
                     Dot(
-                        x = random.nextFloat() * newWidth,
-                        y = random.nextFloat() * newHeight,
-                        vx = (random.nextFloat() - 0.5f) * 10f,
-                        vy = (random.nextFloat() - 0.5f) * 10f,
-                        radius = 0.8f + depth * 2.1f,
+                        x = radius + random.nextFloat() * spanX,
+                        y = radius + random.nextFloat() * spanY,
+                        vx = (random.nextFloat() - 0.5f) * 8f,
+                        vy = (random.nextFloat() - 0.5f) * 8f,
+                        radius = radius,
                         depth = depth,
-                        alpha = 0.14f + depth * 0.42f
+                        alpha = 0.16f + depth * 0.46f,
+                        seed = random.nextFloat() * 6.2831853f,
+                        freqX = 0.35f + random.nextFloat() * 0.55f,
+                        freqY = 0.35f + random.nextFloat() * 0.55f
                     )
                 )
             }
@@ -195,8 +242,10 @@ private class ParticleField(private val count: Int) {
             val scaleX = if (width > 0f) newWidth / width else 1f
             val scaleY = if (height > 0f) newHeight / height else 1f
             for (dot in dots) {
-                dot.x *= scaleX
-                dot.y *= scaleY
+                val maxX = (newWidth - dot.radius).coerceAtLeast(dot.radius)
+                val maxY = (newHeight - dot.radius).coerceAtLeast(dot.radius)
+                dot.x = (dot.x * scaleX).coerceIn(dot.radius, maxX)
+                dot.y = (dot.y * scaleY).coerceIn(dot.radius, maxY)
             }
             width = newWidth
             height = newHeight
@@ -209,14 +258,22 @@ private class ParticleField(private val count: Int) {
         driftY: Float,
         impulse: Float,
         touch: Offset?,
-        touchRadius: Float
+        touchRadius: Float,
+        phase: Double
     ) {
         if (dt <= 0f || dots.isEmpty() || width <= 0f || height <= 0f) return
         val centerX = width / 2f
         val centerY = height / 2f
         for (dot in dots) {
-            // Ближний слой (depth ~ 1) дрейфует заметно быстрее дальнего.
             val parallax = 0.35f + dot.depth * 1.15f
+
+            // Легкое хаотичное броуновское покачивание в разные стороны.
+            val brownianX = sin(phase * dot.freqX + dot.seed).toFloat()
+            val brownianY = cos(phase * dot.freqY + dot.seed * 1.7).toFloat()
+            dot.vx += brownianX * 9f * parallax * dt
+            dot.vy += brownianY * 9f * parallax * dt
+
+            // Только отклонение от откалиброванной базы, без постоянной гравитации.
             dot.vx += driftX * parallax * dt * 14f
             dot.vy += driftY * parallax * dt * 14f
 
@@ -234,8 +291,9 @@ private class ParticleField(private val count: Int) {
                 val distance = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)
                 if (distance < touchRadius) {
                     val force = 1f - distance / touchRadius
-                    dot.vx += (dx / distance) * force * 260f * dt
-                    dot.vy += (dy / distance) * force * 260f * dt
+                    val wave = 0.85f + 0.15f * sin(phase * 5.0 + distance.toDouble() * 0.04).toFloat()
+                    dot.vx += (dx / distance) * force * wave * 420f * dt
+                    dot.vy += (dy / distance) * force * wave * 420f * dt
                 }
             }
 
@@ -245,14 +303,27 @@ private class ParticleField(private val count: Int) {
             dot.x += dot.vx * dt
             dot.y += dot.vy * dt
 
-            if (dot.x < -12f) dot.x = width + 12f
-            if (dot.x > width + 12f) dot.x = -12f
-            if (dot.y < -12f) dot.y = height + 12f
-            if (dot.y > height + 12f) dot.y = -12f
+            // Упругое отражение: частица остаётся строго внутри экрана.
+            val maxX = (width - dot.radius).coerceAtLeast(dot.radius)
+            val maxY = (height - dot.radius).coerceAtLeast(dot.radius)
+            if (dot.x < dot.radius) {
+                dot.x = dot.radius
+                dot.vx = -dot.vx * 0.85f
+            } else if (dot.x > maxX) {
+                dot.x = maxX
+                dot.vx = -dot.vx * 0.85f
+            }
+            if (dot.y < dot.radius) {
+                dot.y = dot.radius
+                dot.vy = -dot.vy * 0.85f
+            } else if (dot.y > maxY) {
+                dot.y = maxY
+                dot.vy = -dot.vy * 0.85f
+            }
         }
     }
 
-    fun draw(scope: DrawScope, linkDistance: Float, phase: Double) {
+    fun draw(scope: DrawScope, linkDistance: Float, lineStroke: Float, phase: Double) {
         val maxDistanceSquared = linkDistance * linkDistance
         for (i in dots.indices) {
             val a = dots[i]
@@ -263,18 +334,18 @@ private class ParticleField(private val count: Int) {
                 val distanceSquared = dx * dx + dy * dy
                 if (distanceSquared < maxDistanceSquared) {
                     val strength = 1f - sqrt(distanceSquared) / linkDistance
-                    val alpha = (strength * 0.16f * (a.depth + b.depth) / 2f).coerceIn(0f, 0.2f)
+                    val alpha = (strength * 0.26f * (a.depth + b.depth) / 2f).coerceIn(0f, 0.32f)
                     scope.drawLine(
                         color = ArenaDesign.Accent.copy(alpha = alpha),
                         start = Offset(a.x, a.y),
                         end = Offset(b.x, b.y),
-                        strokeWidth = 0.7f
+                        strokeWidth = lineStroke
                     )
                 }
             }
         }
         for (dot in dots) {
-            val twinkle = 0.88f + 0.12f * sin(phase * 0.9 + dot.x.toDouble() * 0.013).toFloat()
+            val twinkle = 0.86f + 0.14f * sin(phase * 0.9 + dot.x.toDouble() * 0.013).toFloat()
             scope.drawCircle(
                 color = ArenaDesign.Accent.copy(alpha = (dot.alpha * twinkle).coerceIn(0f, 1f)),
                 radius = dot.radius,
@@ -294,9 +365,10 @@ private fun Context.findLifecycleOwner(): LifecycleOwner? {
 }
 
 /**
- * Живой фон с 38 частицами. Подписка на TYPE_ACCELEROMETER через
- * DisposableEffect + LifecycleEventObserver: ON_RESUME — register,
- * ON_PAUSE — unregister, onDispose — полная отписка.
+ * Живой фон: 38 частиц, калибровка нуля акселерометра, невесомость,
+ * упругие границы, параллакс и реакция на касание. Подписка на
+ * TYPE_ACCELEROMETER через DisposableEffect + LifecycleEventObserver:
+ * ON_RESUME — перекалибровка и register, ON_PAUSE — unregister.
  */
 @Composable
 fun ParticleBackground(
@@ -306,10 +378,15 @@ fun ParticleBackground(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val linkDistancePx = with(density) { 110.dp.toPx() }
-    val touchRadiusPx = with(density) { 120.dp.toPx() }
+    val linkDistancePx = with(density) { 130.dp.toPx() }
+    val lineStrokePx = with(density) { 1.dp.toPx() }
+    val touchRadiusPx = with(density) { 140.dp.toPx() }
+    val minRadiusPx = with(density) { 2.2.dp.toPx() }
+    val maxRadiusPx = with(density) { 5.2.dp.toPx() }
 
-    val field = remember(particleCount) { ParticleField(particleCount) }
+    val field = remember(particleCount, minRadiusPx, maxRadiusPx) {
+        ParticleField(particleCount, minRadiusPx, maxRadiusPx)
+    }
     val sensorDrift = remember { SensorDrift() }
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
     var frameTick by remember { mutableStateOf(0L) }
@@ -330,6 +407,7 @@ fun ParticleBackground(
         }
 
         fun register() {
+            sensorDrift.resetCalibration()
             if (sensorManager != null && accelerometer != null) {
                 sensorManager.registerListener(
                     listener,
@@ -367,7 +445,7 @@ fun ParticleBackground(
         }
     }
 
-    LaunchedEffect(field, sensorDrift, touchState, linkDistancePx, touchRadiusPx) {
+    LaunchedEffect(field, sensorDrift, touchState, linkDistancePx, lineStrokePx, touchRadiusPx) {
         var previousFrame = 0L
         while (true) {
             withFrameNanos { now ->
@@ -377,13 +455,15 @@ fun ParticleBackground(
                     ((now - previousFrame) / 1_000_000f).coerceIn(0f, 32f) / 1000f
                 }
                 previousFrame = now
+                val phase = now / 1_000_000_000.0
                 field.update(
                     dt = dt,
                     driftX = sensorDrift.tiltX,
                     driftY = sensorDrift.tiltY,
                     impulse = sensorDrift.impulse,
                     touch = touchState.offset,
-                    touchRadius = touchRadiusPx
+                    touchRadius = touchRadiusPx,
+                    phase = phase
                 )
                 sensorDrift.decay(dt)
                 frameTick = now
@@ -393,11 +473,13 @@ fun ParticleBackground(
 
     Canvas(modifier = modifier) {
         val frame = frameTick
+        val phase = frame / 1_000_000_000.0
         field.ensureSize(size.width, size.height)
         field.draw(
             scope = this,
             linkDistance = linkDistancePx,
-            phase = frame / 1_000_000_000.0
+            lineStroke = lineStrokePx,
+            phase = phase
         )
     }
 }

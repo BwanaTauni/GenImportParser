@@ -21,8 +21,9 @@ import kotlin.math.roundToInt
  * 2) каждая категория -> страницы ?limit=100&page=N, пока есть карточки товаров
  *    и пока не начались повторы URL товаров;
  * 3) слияние с локальной базой по ключу url: сравнение цен, выставление
- *    priceDropFlag, автокаталогизация, сохранение пользовательских полей
- *    и атомарная запись catalog_db.json.
+ *    priceDropFlag, наличие (inStock), автокаталогизация и алиасы из
+ *    встроенного справочника, учёт новинок (firstSeenAt/isNew), сохранение
+ *    пользовательских полей и атомарная запись catalog_db.json.
  *
  * Результат всегда отсортирован по убыванию discountPercent.
  */
@@ -86,6 +87,20 @@ object ParserEngine {
 
     private const val DISCOUNT_HINT_SELECTOR =
         ".discount, .saving, .percent, .sticker__item, .label-danger, .product-discount"
+
+    /** В теме UniShop2 блок корзины получает класс disabled у отсутствующих товаров. */
+    private const val CART_BLOCK_SELECTOR = ".product-thumb__cart, .cart"
+
+    private const val OUT_OF_STOCK_SELECTOR = ".out-of-stock, .product-thumb__cart.disabled"
+
+    /** Тексты кнопки/подписи, которыми сайт помечает отсутствующий товар. */
+    private val OUT_OF_STOCK_TEXTS = listOf("уведомить", "нет в наличии")
+
+    /** Значение title у индикатора количества, означающее «закончился». */
+    private const val QTY_EMPTY_TITLE = "закончился"
+
+    /** Подпись атрибута карточки, из которого берётся запасная строка вещества. */
+    private const val ACTIVE_SUBSTANCE_LABEL = "действующее вещество"
 
     private data class PriceData(
         val current: Double,
@@ -204,13 +219,16 @@ object ParserEngine {
         CatalogStorage.save(context, merged)
         val result = sortByDiscount(merged)
 
+        val newCount = result.count { product -> product.isNew }
+        val outOfStock = result.count { product -> !product.inStock }
         onProgress(
             ParseProgress(
                 categoryIndex = categories.size,
                 categoryCount = categories.size,
                 productsFound = result.size,
                 priceDrops = priceDropUrls.size,
-                message = "Готово: товаров в базе ${result.size}, снижений цены ${priceDropUrls.size}"
+                message = "Готово: товаров ${result.size}, снижений цены ${priceDropUrls.size}, " +
+                    "новинок $newCount, нет в наличии $outOfStock"
             )
         )
         result
@@ -243,6 +261,7 @@ object ParserEngine {
      * Прогоняет свежие карточки через AutoCategorizer и переносит на них
      * пользовательские поля из базы. Ручной customGroup имеет приоритет над
      * автоматической группой; isFavorite и isArchived не изменяются.
+     * firstSeenAt и isNew окончательно решает CatalogStorage.merge.
      */
     private fun preserveUserState(existing: List<Product>, incoming: List<Product>): List<Product> {
         val previousByUrl = existing.associateBy { it.url }
@@ -253,7 +272,10 @@ object ParserEngine {
             AutoCategorizer.applyTo(withManualGroup).copy(
                 isFavorite = previous.isFavorite,
                 isArchived = previous.isArchived,
-                customGroup = previous.customGroup
+                customGroup = previous.customGroup,
+                aliasesAndSummary = AutoCategorizer.applyTo(withManualGroup)
+                    .aliasesAndSummary
+                    .ifBlank { previous.aliasesAndSummary }
             )
         }
     }
@@ -316,7 +338,10 @@ object ParserEngine {
         return Elements()
     }
 
-    /** Разбор одной карточки товара с немедленной автокаталогизацией. null — если это не товар. */
+    /**
+     * Разбор одной карточки товара с немедленной автокаталогизацией.
+     * null — если это не товар (нет ссылки, названия или цены).
+     */
     private fun parseCard(card: Element, pageUrl: String): Product? {
         val link = PRODUCT_LINK_SELECTORS.firstNotNullOfOrNull { selector ->
             card.selectFirst(selector)?.takeIf { it.attr("href").isNotBlank() }
@@ -333,7 +358,7 @@ object ParserEngine {
         val priceData = extractPriceData(card)
         if (priceData.current <= 0.0) return null
 
-        return AutoCategorizer.applyTo(
+        val categorized = AutoCategorizer.applyTo(
             Product(
                 id = productIdFromUrl(url),
                 title = title,
@@ -344,9 +369,87 @@ object ParserEngine {
                 isFavorite = false,
                 isArchived = false,
                 customGroup = null,
-                lastUpdated = System.currentTimeMillis()
+                lastUpdated = System.currentTimeMillis(),
+                inStock = detectInStock(card)
             )
         )
+
+        if (categorized.aliasesAndSummary.isBlank()) {
+            val substance = extractActiveSubstance(card)
+            if (substance.isNotBlank()) {
+                return categorized.copy(aliasesAndSummary = substance)
+            }
+        }
+        return categorized
+    }
+
+    /**
+     * Наличие товара на складе по разметке карточки UniShop2.
+     *
+     * Наличие обозначается блоком `.product-thumb__cart.disabled` и кнопкой
+     * «Уведомить о наличии» — они идут строго парой. Дополнительно проверяются
+     * класс `.out-of-stock`, `data-quantity="0"` и индикатор количества с
+     * title «Закончился» или классом percent-0.
+     *
+     * Внимание: ссылка `.uni-href` в этой теме — счётчик отзывов (data-href на
+     * #tab-review), а не признак отсутствия, поэтому на наличие не влияет.
+     * Промежуточные значения индикатора («Почти закончился», «Мало») означают,
+     * что товар ещё в наличии.
+     */
+    private fun detectInStock(card: Element): Boolean {
+        val cart = card.selectFirst(CART_BLOCK_SELECTOR)
+        if (cart != null && cart.hasClass("disabled")) return false
+        if (card.selectFirst(OUT_OF_STOCK_SELECTOR) != null) return false
+
+        if (card.attr("data-quantity").trim() == "0") return false
+        val qtyZero = card.select("[data-quantity]").any { element ->
+            element.attr("data-quantity").trim() == "0"
+        }
+        if (qtyZero) return false
+
+        val buttonsText = card.select("button, .btn").joinToString(separator = " ") { it.text() }
+            .lowercase(Locale.ROOT)
+        if (OUT_OF_STOCK_TEXTS.any { text -> buttonsText.contains(text) }) return false
+        val cardText = card.text().lowercase(Locale.ROOT)
+        if (cardText.contains("нет в наличии")) return false
+
+        val qtyBar = card.selectFirst(".qty-indicator__bar")
+        if (qtyBar != null && qtyBar.attr("title").trim().lowercase(Locale.ROOT) == QTY_EMPTY_TITLE) {
+            return false
+        }
+        val qtyPercent = card.selectFirst(".qty-indicator__percent")
+        if (qtyPercent != null && qtyPercent.hasClass("percent-0")) return false
+
+        return true
+    }
+
+    /**
+     * Запасная строка описания: значение первого атрибута карточки
+     * («Действующее вещество: BPC-157 Acetate 10 мг»). Берётся только для
+     * товаров, которых нет во встроенном справочнике; лишних запросов не делает.
+     */
+    private fun extractActiveSubstance(card: Element): String {
+        val valueSpan = card.selectFirst(".product-thumb__attribute-value")
+        val direct = valueSpan?.text()?.trim().orEmpty()
+        if (direct.isNotBlank()) return direct.take(90)
+
+        val attributeText = card.selectFirst(".product-thumb__attribute, .attribute")
+            ?.text()
+            .orEmpty()
+        val lower = attributeText.lowercase(Locale.ROOT)
+        val labelIndex = lower.indexOf(ACTIVE_SUBSTANCE_LABEL)
+        if (labelIndex < 0) return ""
+
+        val tail = attributeText.substring(labelIndex + ACTIVE_SUBSTANCE_LABEL.length)
+            .trim()
+            .removePrefix(":")
+            .trim()
+        val cut = tail
+            .substringBefore("Цена за")
+            .substringBefore("Упаковка")
+            .substringBefore("Цена")
+            .trim()
+        return cut.take(90)
     }
 
     /**
