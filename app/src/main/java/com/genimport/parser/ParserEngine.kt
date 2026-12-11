@@ -20,7 +20,11 @@ import kotlin.math.roundToInt
  * 1) главная страница -> уникальные ссылки на категории из меню каталога;
  * 2) каждая категория -> страницы ?limit=100&page=N, пока есть карточки товаров
  *    и пока не начались повторы URL товаров;
- * 3) слияние с локальной базой по ключу url и сохранение в catalog_db.json.
+ * 3) слияние с локальной базой по ключу url: сравнение цен, выставление
+ *    priceDropFlag, автокаталогизация, сохранение пользовательских полей
+ *    и атомарная запись catalog_db.json.
+ *
+ * Результат всегда отсортирован по убыванию discountPercent.
  */
 object ParserEngine {
 
@@ -89,14 +93,23 @@ object ParserEngine {
         val discount: Int
     )
 
+    /** Единый порядок выдачи базы: сначала самые большие скидки. */
+    fun sortByDiscount(products: List<Product>): List<Product> =
+        products.sortedByDescending { product -> product.discountPercent }
+
     /**
-     * Полный проход каталога. Возвращает актуальное содержимое локальной базы.
+     * Полный проход каталога. Возвращает актуальное содержимое локальной базы,
+     * отсортированное по убыванию discountPercent.
      * onProgress вызывается на Dispatchers.IO и предназначен только для обновления UI-состояния.
      */
     suspend fun refreshCatalog(
         context: Context,
         onProgress: (ParseProgress) -> Unit = {}
     ): List<Product> = withContext(Dispatchers.IO) {
+        // Читаем базу до сетевых запросов: она нужна для миграции и сравнения цен.
+        val existing = CatalogStorage.load(context)
+        val fallback = sortByDiscount(existing)
+
         onProgress(ParseProgress(message = "Загрузка главной страницы…"))
 
         val home: Document? = try {
@@ -105,14 +118,24 @@ object ParserEngine {
             null
         }
         if (home == null) {
-            onProgress(ParseProgress(message = "Не удалось загрузить главную страницу"))
-            return@withContext CatalogStorage.load(context)
+            onProgress(
+                ParseProgress(
+                    productsFound = fallback.size,
+                    message = "Не удалось загрузить главную страницу"
+                )
+            )
+            return@withContext fallback
         }
 
         val categories = collectCategories(home)
         if (categories.isEmpty()) {
-            onProgress(ParseProgress(message = "Категории каталога не найдены"))
-            return@withContext CatalogStorage.load(context)
+            onProgress(
+                ParseProgress(
+                    productsFound = fallback.size,
+                    message = "Категории каталога не найдены"
+                )
+            )
+            return@withContext fallback
         }
 
         val collected = mutableListOf<Product>()
@@ -163,19 +186,76 @@ object ParserEngine {
             }
         }
 
-        val existing = CatalogStorage.load(context)
-        val merged = CatalogStorage.merge(existing, collected)
+        if (collected.isEmpty()) {
+            onProgress(
+                ParseProgress(
+                    categoryIndex = categories.size,
+                    categoryCount = categories.size,
+                    productsFound = fallback.size,
+                    message = "Товары не найдены, база не изменена"
+                )
+            )
+            return@withContext fallback
+        }
+
+        val priceDropUrls = computePriceDropUrls(existing, collected)
+        val prepared = preserveUserState(existing, collected)
+        val merged = CatalogStorage.merge(existing, prepared, priceDropUrls)
         CatalogStorage.save(context, merged)
+        val result = sortByDiscount(merged)
 
         onProgress(
             ParseProgress(
                 categoryIndex = categories.size,
                 categoryCount = categories.size,
-                productsFound = merged.size,
-                message = "Готово: товаров в базе ${merged.size}"
+                productsFound = result.size,
+                priceDrops = priceDropUrls.size,
+                message = "Готово: товаров в базе ${result.size}, снижений цены ${priceDropUrls.size}"
             )
         )
-        merged
+        result
+    }
+
+    /**
+     * Сравнивает новую цену с сохранённой. Флаг выставляется, если цена стала
+     * ниже прежней, впервые появилась скидка (discountPercent либо oldPrice)
+     * либо скидка выросла. Для новых товаров флаг не выставляется.
+     */
+    private fun computePriceDropUrls(existing: List<Product>, incoming: List<Product>): Set<String> {
+        val previousByUrl = existing.associateBy { it.url }
+        val result = HashSet<String>()
+        for (fresh in incoming) {
+            val previous = previousByUrl[fresh.url] ?: continue
+            val priceBecameLower = fresh.currentPrice < previous.currentPrice
+            val discountAppeared = fresh.discountPercent > 0 && previous.discountPercent == 0
+            val oldPriceAppeared = fresh.oldPrice != null &&
+                previous.oldPrice == null &&
+                fresh.oldPrice > fresh.currentPrice
+            val discountGrew = fresh.discountPercent > previous.discountPercent
+            if (priceBecameLower || discountAppeared || oldPriceAppeared || discountGrew) {
+                result.add(fresh.url)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Прогоняет свежие карточки через AutoCategorizer и переносит на них
+     * пользовательские поля из базы. Ручной customGroup имеет приоритет над
+     * автоматической группой; isFavorite и isArchived не изменяются.
+     */
+    private fun preserveUserState(existing: List<Product>, incoming: List<Product>): List<Product> {
+        val previousByUrl = existing.associateBy { it.url }
+        return incoming.map { fresh ->
+            val previous = previousByUrl[fresh.url]
+                ?: return@map AutoCategorizer.applyTo(fresh)
+            val withManualGroup = fresh.copy(customGroup = previous.customGroup)
+            AutoCategorizer.applyTo(withManualGroup).copy(
+                isFavorite = previous.isFavorite,
+                isArchived = previous.isArchived,
+                customGroup = previous.customGroup
+            )
+        }
     }
 
     /** Подключение с реалистичным User-Agent, таймаутом 15 с и ignoreHttpErrors(true). */
@@ -236,7 +316,7 @@ object ParserEngine {
         return Elements()
     }
 
-    /** Разбор одной карточки товара. null — если это не товар. */
+    /** Разбор одной карточки товара с немедленной автокаталогизацией. null — если это не товар. */
     private fun parseCard(card: Element, pageUrl: String): Product? {
         val link = PRODUCT_LINK_SELECTORS.firstNotNullOfOrNull { selector ->
             card.selectFirst(selector)?.takeIf { it.attr("href").isNotBlank() }
@@ -253,17 +333,19 @@ object ParserEngine {
         val priceData = extractPriceData(card)
         if (priceData.current <= 0.0) return null
 
-        return Product(
-            id = productIdFromUrl(url),
-            title = title,
-            url = url,
-            currentPrice = priceData.current,
-            oldPrice = priceData.old?.takeIf { it > priceData.current },
-            discountPercent = priceData.discount,
-            isFavorite = false,
-            isArchived = false,
-            customGroup = null,
-            lastUpdated = System.currentTimeMillis()
+        return AutoCategorizer.applyTo(
+            Product(
+                id = productIdFromUrl(url),
+                title = title,
+                url = url,
+                currentPrice = priceData.current,
+                oldPrice = priceData.old?.takeIf { it > priceData.current },
+                discountPercent = priceData.discount,
+                isFavorite = false,
+                isArchived = false,
+                customGroup = null,
+                lastUpdated = System.currentTimeMillis()
+            )
         )
     }
 
