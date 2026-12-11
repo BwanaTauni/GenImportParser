@@ -16,7 +16,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,12 +55,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -127,18 +136,52 @@ private class RowActions(
     val onDismissNew: (Product) -> Unit = onArchive
 )
 
+/**
+ * Режим сортировки. DEFAULT — порядок каталога как есть (по убыванию скидки,
+ * его задаёт ParserEngine.sortByDiscount), поэтому «Скидка ↓» = DISCOUNT_DESC.
+ */
 private enum class SortMode(val label: String) {
-    DISCOUNT_DESC("Скидка % ↓"),
+    DEFAULT("—"),
+    DISCOUNT_DESC("% ↓"),
+    DISCOUNT_ASC("% ↑"),
     PRICE_ASC("Цена ↑"),
-    PRICE_DESC("Цена ↓"),
-    TITLE("А-Я")
+    PRICE_DESC("Цена ↓")
 }
 
 private fun sortProducts(products: List<Product>, mode: SortMode): List<Product> = when (mode) {
+    SortMode.DEFAULT -> products
     SortMode.DISCOUNT_DESC -> products.sortedByDescending { it.discountPercent }
+    SortMode.DISCOUNT_ASC -> products.sortedBy { it.discountPercent }
     SortMode.PRICE_ASC -> products.sortedBy { it.currentPrice }
     SortMode.PRICE_DESC -> products.sortedByDescending { it.currentPrice }
-    SortMode.TITLE -> products.sortedBy { it.title.lowercase(Locale.ROOT) }
+}
+
+/** Трёхпозиционный цикл кнопки `%`: выкл → % ↓ → % ↑ → выкл. */
+private fun nextDiscountSort(current: SortMode): SortMode = when (current) {
+    SortMode.DISCOUNT_DESC -> SortMode.DISCOUNT_ASC
+    SortMode.DISCOUNT_ASC -> SortMode.DEFAULT
+    else -> SortMode.DISCOUNT_DESC
+}
+
+/** Трёхпозиционный цикл кнопки «Цена»: выкл → Цена ↑ → Цена ↓ → выкл. */
+private fun nextPriceSort(current: SortMode): SortMode = when (current) {
+    SortMode.PRICE_ASC -> SortMode.PRICE_DESC
+    SortMode.PRICE_DESC -> SortMode.DEFAULT
+    else -> SortMode.PRICE_ASC
+}
+
+/** Подпись кнопки сортировки по скидке: «%», «% ↓» или «% ↑». */
+private fun discountSortLabel(mode: SortMode): String = when (mode) {
+    SortMode.DISCOUNT_DESC -> "% ↓"
+    SortMode.DISCOUNT_ASC -> "% ↑"
+    else -> "%"
+}
+
+/** Подпись кнопки сортировки по цене: «Цена», «Цена ↑» или «Цена ↓». */
+private fun priceSortLabel(mode: SortMode): String = when (mode) {
+    SortMode.PRICE_ASC -> "Цена ↑"
+    SortMode.PRICE_DESC -> "Цена ↓"
+    else -> "Цена"
 }
 
 /** Диапазон скидок подгруппы: от большей к меньшей через дефис. */
@@ -229,8 +272,80 @@ private fun ExpandArrow(onClick: () -> Unit) {
 }
 
 /**
+ * Схематичная векторная урна: тонкая крышка с ручкой, трапеция корзины
+ * и две вертикальные штрих-линии внутри. Без эмодзи и внешних ресурсов.
+ */
+@Composable
+private fun TrashIcon(tint: Color = ArenaDesign.TextMuted) {
+    Canvas(
+        modifier = Modifier
+            .width(14.dp)
+            .height(14.dp)
+    ) {
+        val stroke = 1.3.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val strokeStyle = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        // Крышка.
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.12f, h * 0.24f),
+            end = Offset(w * 0.88f, h * 0.24f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        // Ручка сверху.
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.38f, h * 0.24f),
+            end = Offset(w * 0.38f, h * 0.12f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.62f, h * 0.24f),
+            end = Offset(w * 0.62f, h * 0.12f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.38f, h * 0.12f),
+            end = Offset(w * 0.62f, h * 0.12f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        // Трапеция корзины.
+        val body = Path().apply {
+            moveTo(w * 0.20f, h * 0.24f)
+            lineTo(w * 0.28f, h * 0.92f)
+            lineTo(w * 0.72f, h * 0.92f)
+            lineTo(w * 0.80f, h * 0.24f)
+        }
+        drawPath(path = body, color = tint, style = strokeStyle)
+        // Два вертикальных штриха внутри.
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.42f, h * 0.38f),
+            end = Offset(w * 0.45f, h * 0.78f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.58f, h * 0.38f),
+            end = Offset(w * 0.55f, h * 0.78f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+/**
  * Плоская плашка поверх строки: полный заголовок и описание без обрезки.
- * Живёт в той же карточке, без теней и затемнения остального экрана.
+ * Фон непрозрачный (ArenaDesign.Surface), чтобы нижняя карточка не просвечивала.
  */
 @Composable
 private fun FullTextPlate(
@@ -243,7 +358,9 @@ private fun FullTextPlate(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .arenaCard()
+            .clip(ArenaDesign.Shape)
+            .background(ArenaDesign.Surface)
+            .border(ArenaDesign.Hairline, ArenaDesign.Shape)
             .clickable(onClick = onDismiss)
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
@@ -451,28 +568,27 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp)
+                        .height(36.dp)
                         .arenaCard()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "GENIMPORT // CATALOG",
                         color = ArenaDesign.Accent,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontFamily = ArenaDesign.Mono,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
                     )
                     Spacer(Modifier.weight(1f))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        HeaderStat("Всего", products.size)
-                        HeaderStat("Скидки", discountCount)
-                        HeaderStat("Снижения", dropCount)
-                        HeaderStat("В нал.", inStockCount, ArenaDesign.Success)
-                        HeaderStat("Новые", newCount)
-                    }
+                    Text(
+                        text = "Всего: ${products.size} · Скидки: $discountCount · Новые: $newCount",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        maxLines = 1
+                    )
                 }
             }
 
@@ -601,22 +717,15 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     }
                     item {
                         CompactChip(
-                            text = "Скидки",
+                            text = "%",
                             selected = filter == CatalogFilter.DISCOUNTS,
-                            onClick = { filter = CatalogFilter.DISCOUNTS }
-                        )
-                    }
-                    item {
-                        CompactChip(
-                            text = "В наличии ($inStockCount)",
-                            selected = filter == CatalogFilter.IN_STOCK,
-                            onClick = { filter = CatalogFilter.IN_STOCK },
+                            onClick = { filter = CatalogFilter.DISCOUNTS },
                             mono = true
                         )
                     }
                     item {
                         CompactChip(
-                            text = "Новые ($newCount)",
+                            text = "NEW ($newCount)",
                             selected = filter == CatalogFilter.NEW,
                             onClick = { filter = CatalogFilter.NEW },
                             mono = true
@@ -630,27 +739,34 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                             mono = true
                         )
                     }
+                }
+            }
+
+            item(key = "sortrow") {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     item {
-                        Text(
-                            text = "СОРТ",
-                            color = ArenaDesign.TextMuted,
-                            fontSize = 9.sp,
-                            fontFamily = ArenaDesign.Mono,
-                            modifier = Modifier.padding(horizontal = 2.dp)
+                        QuietChip(
+                            text = discountSortLabel(sortMode),
+                            active = sortMode == SortMode.DISCOUNT_DESC ||
+                                sortMode == SortMode.DISCOUNT_ASC,
+                            onClick = { sortMode = nextDiscountSort(sortMode) }
                         )
                     }
-                    items(SortMode.values().toList()) { mode ->
-                        CompactChip(
-                            text = mode.label,
-                            selected = sortMode == mode,
-                            onClick = { sortMode = mode },
-                            mono = true
+                    item {
+                        QuietChip(
+                            text = priceSortLabel(sortMode),
+                            active = sortMode == SortMode.PRICE_ASC ||
+                                sortMode == SortMode.PRICE_DESC,
+                            onClick = { sortMode = nextPriceSort(sortMode) }
                         )
                     }
                     item {
-                        CompactChip(
+                        QuietChip(
                             text = "Свернуть все",
-                            selected = false,
+                            active = false,
                             onClick = {
                                 collapsedGroups = visibleGroupNames.toSet()
                                 expandedSubGroups = emptySet()
@@ -658,9 +774,9 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                         )
                     }
                     item {
-                        CompactChip(
+                        QuietChip(
                             text = "Развернуть все",
-                            selected = false,
+                            active = false,
                             onClick = {
                                 collapsedGroups = emptySet()
                                 expandedSubGroups = allSubKeys
@@ -812,6 +928,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                                     maxPrice = formatPrice(sortedSub.maxOf { it.currentPrice }),
                                     fullOpen = fullKey == subFullKey,
                                     archiveMode = archiveMode,
+                                    newMode = filter == CatalogFilter.NEW,
                                     onToggle = {
                                         expandedSubGroups = if (expanded) {
                                             expandedSubGroups - subKey
@@ -832,6 +949,12 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                                             CatalogStorage.setSubGroupArchived(context, group, subName, false)
                                         }
                                         status = "Подгруппа «$subName» восстановлена"
+                                    },
+                                    onDismissNew = {
+                                        applyStorage {
+                                            CatalogStorage.dismissSubGroupNew(context, group, subName)
+                                        }
+                                        status = "Убрано из «Новых»: $subName"
                                     }
                                 )
                             }
@@ -918,6 +1041,35 @@ private fun CompactChip(
         colors = FilterChipDefaults.filterChipColors(),
         modifier = Modifier.height(32.dp)
     )
+}
+
+/**
+ * Приглушённая компактная кнопка второй строки: высота 26.dp, шрифт 10.sp,
+ * тихий контур и фон. Подсвечивается только в активном состоянии сортировки.
+ */
+@Composable
+private fun QuietChip(text: String, active: Boolean, onClick: () -> Unit) {
+    val contentColor = if (active) ArenaDesign.Accent else ArenaDesign.TextMuted
+    val borderColor = if (active) ArenaDesign.Accent.copy(alpha = 0.55f) else ArenaDesign.Border
+    val background = if (active) ArenaDesign.Accent.copy(alpha = 0.10f) else ArenaDesign.SurfaceTranslucent
+    Box(
+        modifier = Modifier
+            .height(26.dp)
+            .clip(ArenaDesign.Shape)
+            .background(background)
+            .border(BorderStroke(1.dp, borderColor), ArenaDesign.Shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = contentColor,
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono,
+            maxLines = 1
+        )
+    }
 }
 
 @Composable
@@ -1007,11 +1159,13 @@ private fun SubGroupRow(
     maxPrice: String,
     fullOpen: Boolean,
     archiveMode: Boolean,
+    newMode: Boolean,
     onToggle: () -> Unit,
     onShowFull: () -> Unit,
     onDismissFull: () -> Unit,
     onArchive: () -> Unit,
-    onRestore: () -> Unit
+    onRestore: () -> Unit,
+    onDismissNew: () -> Unit
 ) {
     LaunchedEffect(fullOpen) {
         if (fullOpen) {
@@ -1078,6 +1232,16 @@ private fun SubGroupRow(
                     fontFamily = ArenaDesign.Mono,
                     modifier = Modifier.clickable(onClick = onRestore)
                 )
+            } else if (newMode) {
+                Box(
+                    modifier = Modifier
+                        .width(26.dp)
+                        .height(30.dp)
+                        .clickable(onClick = onDismissNew),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TrashIcon()
+                }
             } else {
                 Box(
                     modifier = Modifier
@@ -1228,11 +1392,7 @@ private fun CompactProductRow(product: Product, archiveMode: Boolean, actions: R
                         .clickable { actions.onDismissNew(product) },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "🗑",
-                        color = ArenaDesign.TextMuted,
-                        fontSize = 13.sp
-                    )
+                    TrashIcon()
                 }
                 archiveMode -> Text(
                     text = "Восстановить",

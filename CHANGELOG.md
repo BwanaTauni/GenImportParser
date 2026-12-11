@@ -1,5 +1,29 @@
 # Changelog — GenImport Parser
 
+## v0.7 — 2026-12-11
+
+Точечная полировка по итогам живого теста v0.6. Изменены `Models.kt` (Волна 1) и `MainActivity.kt` (Волна 2); `ParserEngine.kt`, `ParticleBackground.kt` и конфиги не тронуты.
+
+- **`Models.kt` — первый прогон и массовый сброс новинок:**
+  - `CatalogStorage.merge`: добавлен флаг `val isInitialSeed = existing.isEmpty()`; для нового URL ставится `isNew = !isInitialSeed`, то есть первый парсинг на пустом каталоге наполняет базу без «новинок», а метку получают только товары, появившиеся при последующих обновлениях. `firstSeenAt` заполняется всегда.
+  - Новый `dismissSubGroupNew(context, groupName, subGroupName)` — массово снимает `isNew` у подгруппы внутри группы (регистронезависимо), не удаляя товары и не отправляя их в архив.
+- **`MainActivity.kt` — компактная шапка:**
+  - Шапка приведена к одной строке фиксированной высоты `36.dp`: слева `GENIMPORT // CATALOG` (`11.sp`), справа компактно `Всего: X · Скидки: Y · Новые: Z` (`9.sp`, mono). Двухэтажные `HeaderStat` с `В НАЛ.` убраны — вёрстка больше не едет.
+- **`MainActivity.kt` — фильтры и сортировка разведены на две строки:**
+  - Строка 1 (фильтры, `LazyRow`, чипы `32.dp`, яркий акцент): только `Все`, `%`, `NEW (X)`, `Архив (X)`; чипы «В наличии» и «Снижение цен» удалены.
+  - Строка 2 (сортировка и сворачивание): новые приглушённые кнопки `QuietChip` высотой `26.dp`, шрифт `10.sp`, тихий контур и фон, без слова «СОРТ» и без `А-Я`.
+  - Трёхпозиционная кнопка `%`: `%` → `% ↓` → `% ↑` → сброс в `SortMode.DEFAULT` (`nextDiscountSort`, `discountSortLabel`).
+  - Трёхпозиционная кнопка `Цена`: `Цена` → `Цена ↑` → `Цена ↓` → сброс (`nextPriceSort`, `priceSortLabel`).
+  - `SortMode` переработан: `DEFAULT`, `DISCOUNT_DESC`, `DISCOUNT_ASC`, `PRICE_ASC`, `PRICE_DESC`; `DEFAULT` возвращает каталог в исходном порядке парсера.
+  - В той же строке — компактные `Свернуть все` / `Развернуть все`.
+- **`MainActivity.kt` — векторная урна вместо эмодзи:**
+  - Убран `🗑`. Добавлен `TrashIcon(tint = ArenaDesign.TextMuted)` на `Canvas` `14.dp x 14.dp` с `strokeWidth = 1.3.dp`: крышка с ручкой сверху, трапеция корзины через `Path` и две вертикальные штрих-линии внутри (`StrokeCap.Round`, `StrokeJoin.Round`).
+  - `TrashIcon` используется в режиме «Новые» и у одиночных товаров (`CatalogStorage.dismissNew`), и у составных подгрупп (`SubGroupRow` → `CatalogStorage.dismissSubGroupNew(context, group, name)`).
+- **`MainActivity.kt` — непрозрачный попап:**
+  - `FullTextPlate` больше не использует полупрозрачный `.arenaCard()`: фон `ArenaDesign.Surface` (без альфы) с рамкой `ArenaDesign.Hairline` и скруглением `ArenaDesign.Shape`, поэтому текст нижней карточки не просвечивает.
+- **Проверка:** все четыре Kotlin-файла собираются фронтенд-проверкой `kotlinc 1.9.24` против Android API 34 (`android-all-14`), Compose BOM 2024.06.00 / Material3 1.2.1 / animation 1.6.7, Activity 1.9.0 + activity-compose, lifecycle 2.8.2, jsoup 1.17.2, Gson 2.10.1, coroutines 1.8.1 — ошибок нет. Логика трёхпозиционных кнопок проверена отдельным тестом: `% → % ↓ → % ↑ → %`, `Цена → Цена ↑ → Цена ↓ → Цена`, взаимный сброс режимов работает. `Models.kt` проверен тестами: первый прогон на пустой базе даёт 0 новинок, второй прогон помечает только появившиеся, `dismissSubGroupNew` снимает метку у подгруппы и не трогает остальные.
+- **Релиз:** `GenImportParser_v0.7.zip` (11 записей) и `bundle_v0.7.txt` (дерево 11 файлов + полный `CHANGELOG.md` + все 11 файлов полностью, разделитель из 80 `=` и строка `FILE: путь (v0.7)`).
+
 ## v0.6 — 2026-12-11
 
 Финальная полировка UX. Изменён **только** `MainActivity.kt`; остальные 10 файлов (`Models.kt`, `ParserEngine.kt`, `ParticleBackground.kt`, конфиги) не тронуты. Проект — 11 файлов, временных файлов нет.

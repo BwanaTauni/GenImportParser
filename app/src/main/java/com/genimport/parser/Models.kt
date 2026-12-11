@@ -1214,7 +1214,9 @@ object CatalogStorage {
     /**
      * Слияние по ключу url: обновляет цены/скидки/названия/наличие,
      * но сохраняет isFavorite, isArchived, customGroup, firstSeenAt и isNew.
-     * Новый URL получает firstSeenAt = now и isNew = true.
+     * Новый URL получает firstSeenAt = now; isNew = true только если база
+     * не была пустой (первый прогон на пустом каталоге не помечает всё
+     * скопом как «новинки»).
      * priceDropUrls вычисляется движком парсера по сравнению цен.
      * Результат отсортирован по убыванию discountPercent.
      */
@@ -1224,6 +1226,8 @@ object CatalogStorage {
         priceDropUrls: Set<String> = emptySet()
     ): List<Product> {
         val now = System.currentTimeMillis()
+        // Первый парсинг на пустой базе — это наполнение каталога, а не поток новинок.
+        val isInitialSeed = existing.isEmpty()
         val oldByUrl = existing.associateBy { it.url }
         val merged = LinkedHashMap<String, Product>(oldByUrl)
         for (fresh in incoming) {
@@ -1233,7 +1237,7 @@ object CatalogStorage {
                 categorized.copy(
                     priceDropFlag = false,
                     firstSeenAt = now,
-                    isNew = true,
+                    isNew = !isInitialSeed,
                     lastUpdated = now
                 )
             } else {
@@ -1330,6 +1334,24 @@ object CatalogStorage {
         updateAll(context) { product ->
             if (product.url == url) product.copy(isNew = false) else product
         }
+
+    /**
+     * Массово снимает метку «новинка» у всей подгруппы внутри группы:
+     * товары остаются в каталоге, не архивируются и не удаляются.
+     */
+    fun dismissSubGroupNew(
+        context: Context,
+        groupName: String,
+        subGroupName: String
+    ): List<Product> = updateAll(context) { product ->
+        if (product.groupName.equals(groupName, ignoreCase = true) &&
+            product.subGroupName.equals(subGroupName, ignoreCase = true)
+        ) {
+            product.copy(isNew = false)
+        } else {
+            product
+        }
+    }
 
     /**
      * Ручное назначение группы. При group == null группа пересчитывается
