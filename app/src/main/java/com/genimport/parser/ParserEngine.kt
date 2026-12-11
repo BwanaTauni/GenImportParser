@@ -1,0 +1,386 @@
+package com.genimport.parser
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.jsoup.Connection
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import org.jsoup.select.Elements
+import java.net.URL
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Движок парсера каталога b.genimport.org (OpenCart 3 + тема UniShop2).
+ *
+ * Схема работы:
+ * 1) главная страница -> уникальные ссылки на категории из меню каталога;
+ * 2) каждая категория -> страницы ?limit=100&page=N, пока есть карточки товаров
+ *    и пока не начались повторы URL товаров;
+ * 3) слияние с локальной базой по ключу url и сохранение в catalog_db.json.
+ */
+object ParserEngine {
+
+    private const val CATEGORY_ANCHOR_SELECTOR =
+        "#menu a[href], nav a[href], .menu a[href], .navbar a[href], " +
+            "#column-left a[href], .sidebar a[href], .list-group a[href], " +
+            ".category-list a[href], .catalog-menu a[href], a[href*='route=product/category']"
+
+    private val EXCLUDED_CATEGORY_PARTS = listOf(
+        "javascript:", "mailto:", "tel:",
+        "route=information", "route=checkout", "route=account", "route=affiliate",
+        "route=product/product", "route=product/search", "route=product/compare",
+        "route=product/manufacturer", "route=product/special", "route=common/",
+        "/how_to_buy", "/how-to-buy", "/delivery", "/dostavka", "/shipping",
+        "/pay-metod", "/payment", "/oplata", "/terms", "/oferta", "/privacy",
+        "/contacts", "/contact", "/kontakt", "/certificates", "/sertifikat",
+        "/information", "/article", "/news", "/blog", "/stati",
+        "/affiliate", "/partner", "/voucher", "/testimonials", "/reviews", "/otzyvy",
+        "/nmr", "/cart", "/checkout", "/wishlist", "/compare", "/login",
+        "/register", "/account", "/lk", "/search", "/sitemap", "/faq",
+        "/promotions", "/akcii", "/garantiya", "/warranty", "/about", "/o-nas",
+        ".html", ".htm", ".jpg", ".jpeg", ".png", ".webp", ".pdf", ".css", ".js"
+    )
+
+    private val CARD_SELECTORS = listOf(
+        ".product-thumb.uni-item",
+        ".product-thumb",
+        ".product-layout",
+        ".product-item",
+        ".product-card",
+        ".catalog-item",
+        "[itemtype='http://schema.org/Product']",
+        ".uni-item",
+        ".product-grid > div",
+        ".product-list > div"
+    )
+
+    private val PRODUCT_LINK_SELECTORS = listOf(
+        "a.product-thumb__name[href]",
+        ".caption h4 a[href]",
+        ".name a[href]",
+        ".product-name a[href]",
+        ".product-thumb__image a[href]",
+        ".image a[href]",
+        "h4 a[href]",
+        "h3 a[href]",
+        "h2 a[href]",
+        "a[href]"
+    )
+
+    private const val PRICE_BOX_SELECTOR =
+        ".product-thumb__price, .price, .product-price, .price-box, [itemprop=offers]"
+
+    private const val NEW_PRICE_SELECTOR =
+        ".price-new, .price-special, .special-price, .price-current, [itemprop=price]"
+
+    private const val OLD_PRICE_SELECTOR =
+        ".price-old, .price-regular, .old-price, .price-del, strike, s, del"
+
+    private const val DISCOUNT_HINT_SELECTOR =
+        ".discount, .saving, .percent, .sticker__item, .label-danger, .product-discount"
+
+    private data class PriceData(
+        val current: Double,
+        val old: Double?,
+        val discount: Int
+    )
+
+    /**
+     * Полный проход каталога. Возвращает актуальное содержимое локальной базы.
+     * onProgress вызывается на Dispatchers.IO и предназначен только для обновления UI-состояния.
+     */
+    suspend fun refreshCatalog(
+        context: Context,
+        onProgress: (ParseProgress) -> Unit = {}
+    ): List<Product> = withContext(Dispatchers.IO) {
+        onProgress(ParseProgress(message = "Загрузка главной страницы…"))
+
+        val home: Document? = try {
+            newConnection(CatalogConfig.BASE_URL).get()
+        } catch (e: Exception) {
+            null
+        }
+        if (home == null) {
+            onProgress(ParseProgress(message = "Не удалось загрузить главную страницу"))
+            return@withContext CatalogStorage.load(context)
+        }
+
+        val categories = collectCategories(home)
+        if (categories.isEmpty()) {
+            onProgress(ParseProgress(message = "Категории каталога не найдены"))
+            return@withContext CatalogStorage.load(context)
+        }
+
+        val collected = mutableListOf<Product>()
+        val globalSeen = HashSet<String>()
+
+        categories.forEachIndexed { index, category ->
+            val categorySeen = HashSet<String>()
+            var page = 1
+
+            while (page <= CatalogConfig.MAX_PAGES_PER_CATEGORY) {
+                val pageUrl = buildPageUrl(category.url, page)
+                onProgress(
+                    ParseProgress(
+                        categoryIndex = index + 1,
+                        categoryCount = categories.size,
+                        categoryTitle = category.title,
+                        productsFound = collected.size,
+                        message = "Категория ${index + 1}/${categories.size}: ${category.title} · стр. $page"
+                    )
+                )
+
+                delay(CatalogConfig.REQUEST_DELAY_MS)
+
+                val document: Document? = try {
+                    newConnection(pageUrl).get()
+                } catch (e: Exception) {
+                    null
+                }
+                if (document == null) break
+
+                val cards = findCards(document)
+                if (cards.isEmpty()) break
+
+                var addedOnPage = 0
+                for (card in cards) {
+                    val product = parseCard(card, pageUrl) ?: continue
+                    if (categorySeen.add(product.url)) {
+                        addedOnPage++
+                        if (globalSeen.add(product.url)) {
+                            collected.add(product)
+                        }
+                    }
+                }
+
+                // Пагинация упёрлась в повтор уже собранных карточек.
+                if (addedOnPage == 0) break
+                page++
+            }
+        }
+
+        val existing = CatalogStorage.load(context)
+        val merged = CatalogStorage.merge(existing, collected)
+        CatalogStorage.save(context, merged)
+
+        onProgress(
+            ParseProgress(
+                categoryIndex = categories.size,
+                categoryCount = categories.size,
+                productsFound = merged.size,
+                message = "Готово: товаров в базе ${merged.size}"
+            )
+        )
+        merged
+    }
+
+    /** Подключение с реалистичным User-Agent, таймаутом 15 с и ignoreHttpErrors(true). */
+    private fun newConnection(url: String): Connection = Jsoup.connect(url)
+        .userAgent(CatalogConfig.USER_AGENT)
+        .timeout(CatalogConfig.TIMEOUT_MS)
+        .ignoreHttpErrors(true)
+        .ignoreContentType(true)
+        .followRedirects(true)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+        .header("Referer", CatalogConfig.BASE_URL)
+
+    /**
+     * Уникальные ссылки на категории с главной страницы.
+     * Отсекаются информационные разделы, доставка, оплата, контакты,
+     * корзина, личный кабинет, якоря и ссылки на сами товары.
+     */
+    private fun collectCategories(home: Document): List<CategoryLink> {
+        val baseHost = hostOf(CatalogConfig.BASE_URL)
+        val homeUrl = CatalogConfig.BASE_URL.lowercase(Locale.ROOT).trimEnd('/')
+        val candidates = LinkedHashSet<Element>()
+        candidates.addAll(home.select(CATEGORY_ANCHOR_SELECTOR))
+        if (candidates.isEmpty()) {
+            candidates.addAll(home.select("a[href]"))
+        }
+
+        val result = LinkedHashMap<String, CategoryLink>()
+        for (anchor in candidates) {
+            val raw = anchor.attr("href").trim()
+            if (raw.isEmpty() || raw.startsWith("#")) continue
+
+            val absolute = normalizeUrl(resolveUrl(CatalogConfig.BASE_URL, raw))
+            val lower = absolute.lowercase(Locale.ROOT)
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) continue
+
+            val host = hostOf(absolute)
+            if (host.isEmpty() || (host != baseHost && !host.endsWith(".$baseHost"))) continue
+            if (lower.trimEnd('/') == homeUrl) continue
+            if (EXCLUDED_CATEGORY_PARTS.any { lower.contains(it) }) continue
+            if (result.containsKey(absolute)) continue
+
+            val title = anchor.text().trim()
+                .ifBlank { anchor.attr("title").trim() }
+                .ifBlank { absolute.trimEnd('/').substringAfterLast('/') }
+
+            result[absolute] = CategoryLink(title = title, url = absolute)
+        }
+        return result.values.toList()
+    }
+
+    /** Карточки товаров: сначала специфичные селекторы UniShop2, затем универсальные. */
+    private fun findCards(document: Document): Elements {
+        for (selector in CARD_SELECTORS) {
+            val found = document.select(selector)
+            if (found.isNotEmpty()) return found
+        }
+        return Elements()
+    }
+
+    /** Разбор одной карточки товара. null — если это не товар. */
+    private fun parseCard(card: Element, pageUrl: String): Product? {
+        val link = PRODUCT_LINK_SELECTORS.firstNotNullOfOrNull { selector ->
+            card.selectFirst(selector)?.takeIf { it.attr("href").isNotBlank() }
+        } ?: return null
+
+        val url = normalizeUrl(resolveUrl(pageUrl, link.attr("href").trim()))
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+
+        val title = link.text().trim()
+            .ifBlank { link.attr("title").trim() }
+            .ifBlank { card.selectFirst("img[alt]")?.attr("alt")?.trim().orEmpty() }
+        if (title.isBlank()) return null
+
+        val priceData = extractPriceData(card)
+        if (priceData.current <= 0.0) return null
+
+        return Product(
+            id = productIdFromUrl(url),
+            title = title,
+            url = url,
+            currentPrice = priceData.current,
+            oldPrice = priceData.old?.takeIf { it > priceData.current },
+            discountPercent = priceData.discount,
+            isFavorite = false,
+            isArchived = false,
+            customGroup = null,
+            lastUpdated = System.currentTimeMillis()
+        )
+    }
+
+    /**
+     * Цены: приоритет у .price-new / .price-old, затем у атрибутов
+     * data-price / data-special / data-discount контейнера UniShop2,
+     * затем у текста всего ценового блока.
+     */
+    private fun extractPriceData(card: Element): PriceData {
+        val box = card.selectFirst(PRICE_BOX_SELECTOR)
+        val oldElement = card.selectFirst(OLD_PRICE_SELECTOR)
+        val newElement = card.selectFirst(NEW_PRICE_SELECTOR)
+
+        val dataPrice = box?.attr("data-price")?.trim()?.toDoubleOrNull()
+        val dataSpecial = box?.attr("data-special")?.trim()?.toDoubleOrNull()
+        val parsedNew = newElement?.text()?.let { parsePrice(it) }
+        val parsedOld = oldElement?.text()?.let { parsePrice(it) }
+
+        val boxText = box?.text().orEmpty()
+        val oldText = oldElement?.text().orEmpty()
+        val boxTextWithoutOld = if (oldText.isBlank()) boxText else boxText.replace(oldText, "")
+
+        val current = when {
+            parsedNew != null && parsedNew > 0.0 -> parsedNew
+            dataSpecial != null && dataSpecial > 0.0 -> dataSpecial
+            dataPrice != null && dataPrice > 0.0 -> dataPrice
+            else -> parsePrice(boxTextWithoutOld) ?: 0.0
+        }
+
+        val old = when {
+            parsedOld != null && parsedOld > 0.0 -> parsedOld
+            dataSpecial != null && dataSpecial > 0.0 &&
+                dataPrice != null && dataPrice > dataSpecial -> dataPrice
+            else -> null
+        }
+
+        return PriceData(
+            current = current,
+            old = old,
+            discount = extractDiscount(card, box, current, old)
+        )
+    }
+
+    /** Процент скидки: из старой/новой цены, иначе из разметки или data-discount. */
+    private fun extractDiscount(card: Element, box: Element?, current: Double, old: Double?): Int {
+        if (old != null && old > current && old > 0.0) {
+            return (((old - current) / old) * 100.0).roundToInt().coerceIn(0, 100)
+        }
+        val hints = listOfNotNull(
+            box?.attr("data-discount"),
+            card.selectFirst(DISCOUNT_HINT_SELECTOR)?.text()
+        )
+        for (hint in hints) {
+            val value = Regex("""(\d{1,3})\s*%""").find(hint)
+                ?.groupValues?.get(1)?.toIntOrNull()
+            if (value != null) return value.coerceIn(0, 100)
+        }
+        return 0
+    }
+
+    /** "1 730,00 ₽", "6170.00 ₽", "$1,234.56" -> Double. */
+    private fun parsePrice(raw: String): Double? {
+        val cleaned = raw
+            .replace('\u00A0', ' ')
+            .replace('\u202F', ' ')
+            .replace(Regex("""[^\d.,-]"""), "")
+        if (cleaned.isBlank()) return null
+
+        val lastComma = cleaned.lastIndexOf(',')
+        val lastDot = cleaned.lastIndexOf('.')
+        val normalized = when {
+            lastComma > lastDot -> cleaned.replace(".", "").replace(',', '.')
+            lastDot > lastComma && cleaned.count { it == '.' } > 1 -> cleaned.replace(".", "")
+            else -> cleaned
+        }
+
+        normalized.toDoubleOrNull()?.let { return it }
+        return Regex("""\d+(?:[.,]\d{1,2})?""").find(cleaned)
+            ?.value
+            ?.replace(',', '.')
+            ?.toDoubleOrNull()
+    }
+
+    /** ?limit=100&page=1 или &limit=100&page=1 в зависимости от наличия query. */
+    private fun buildPageUrl(categoryUrl: String, page: Int): String {
+        val clean = stripPagingParams(normalizeUrl(categoryUrl))
+        val separator = if (clean.contains('?')) "&" else "?"
+        return "$clean${separator}limit=${CatalogConfig.PAGE_SIZE}&page=$page"
+    }
+
+    private fun stripPagingParams(url: String): String {
+        val queryStart = url.indexOf('?')
+        if (queryStart < 0) return url
+        val path = url.substring(0, queryStart)
+        val kept = url.substring(queryStart + 1)
+            .split('&')
+            .filter { part ->
+                val key = part.substringBefore('=').lowercase(Locale.ROOT)
+                part.isNotBlank() && key != "limit" && key != "page"
+            }
+        return if (kept.isEmpty()) path else "$path?${kept.joinToString("&")}"
+    }
+
+    private fun resolveUrl(base: String, href: String): String {
+        if (href.startsWith("http://", true) || href.startsWith("https://", true)) return href
+        return try {
+            URL(URL(base), href).toExternalForm()
+        } catch (e: Exception) {
+            if (href.startsWith("/")) CatalogConfig.BASE_URL.trimEnd('/') + href else href
+        }
+    }
+
+    private fun normalizeUrl(raw: String): String = raw.trim().substringBefore('#')
+
+    private fun hostOf(url: String): String = try {
+        URL(url).host.lowercase(Locale.ROOT)
+    } catch (e: Exception) {
+        ""
+    }
+}
