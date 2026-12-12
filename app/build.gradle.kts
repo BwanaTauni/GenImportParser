@@ -15,6 +15,30 @@ android {
         versionName = "1.0"
     }
 
+    /**
+     * Постоянный ключ подписи: один и тот же сертификат на каждой сборке.
+     * Файл app/genimport_signing.jks кладёт CI из base64-строки в build.yml,
+     * поэтому APK обновляется поверх установленного без «Android запретил
+     * установку из-за конфликта подписи». Если файла нет (локальная сборка
+     * без ключа) — применяется стандартная debug-подпись.
+     */
+    signingConfigs {
+        create("persistent") {
+            storeFile = file("genimport_signing.jks")
+            storePassword = "genimport123"
+            keyAlias = "genimport"
+            keyPassword = "genimport123"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (file("genimport_signing.jks").exists()) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

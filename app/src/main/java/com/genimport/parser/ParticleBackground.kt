@@ -186,8 +186,9 @@ private class SensorDrift {
 }
 
 /**
- * Замкнутое поле из 38 микрочастиц: параллакс-слои, броуновский дрейф,
- * упругие границы экрана без телепортации и линии связи между соседями.
+ * Замкнутое поле из 38 микрочастиц: параллакс-слои, крейсерское плавание
+ * в невесомости, плавное искривление траектории и тороидальный перенос
+ * через края экрана (без отскоков), плюс линии связи между соседями.
  */
 private class ParticleField(
     private val count: Int,
@@ -318,32 +319,19 @@ private class ParticleField(
             dot.x += dot.vx * dt
             dot.y += dot.vy * dt
 
-            // Упругое отражение от стенок: частица всегда остаётся внутри экрана.
-            val maxX = (width - dot.radius).coerceAtLeast(dot.radius)
-            val maxY = (height - dot.radius).coerceAtLeast(dot.radius)
-            if (dot.x < dot.radius) {
-                dot.x = dot.radius
-                dot.vx = -dot.vx * 0.9f
-            } else if (dot.x > maxX) {
-                dot.x = maxX
-                dot.vx = -dot.vx * 0.9f
+            // Тороидальный перенос: за левым/правым и верхним/нижним краем
+            // частица не отскакивает, а выходит с противоположной стороны.
+            // Скорость при переносе сохраняется, поэтому у рамок экрана
+            // частицы больше не сбиваются в плотные дорожки.
+            if (dot.x < -dot.radius) {
+                dot.x = width + dot.radius
+            } else if (dot.x > width + dot.radius) {
+                dot.x = -dot.radius
             }
-            if (dot.y < dot.radius) {
-                dot.y = dot.radius
-                dot.vy = -dot.vy * 0.9f
-            } else if (dot.y > maxY) {
-                dot.y = maxY
-                dot.vy = -dot.vy * 0.9f
-            }
-
-            // Если граница уехала вверх (появилась клавиатура) и частица осталась
-            // за пределами полотна — возвращаем её внутрь мягко, за ~0.3 сек.
-            if (dot.y > height + dot.radius) {
-                dot.y += (maxY - dot.y) * (9f * dt).coerceAtMost(1f)
-                dot.vy -= abs(dot.vy) * (1.6f * dt).coerceAtMost(0.5f)
-            }
-            if (dot.x > width + dot.radius) {
-                dot.x += (maxX - dot.x) * (9f * dt).coerceAtMost(1f)
+            if (dot.y < -dot.radius) {
+                dot.y = height + dot.radius
+            } else if (dot.y > height + dot.radius) {
+                dot.y = -dot.radius
             }
         }
     }
@@ -391,7 +379,7 @@ private fun Context.findLifecycleOwner(): LifecycleOwner? {
 
 /**
  * Живой фон: 38 частиц, калибровка нуля акселерометра, невесомость,
- * упругие границы, параллакс и реакция на касание. Подписка на
+ * тороидальный перенос через края, параллакс и реакция на касание. Подписка на
  * TYPE_ACCELEROMETER через DisposableEffect + LifecycleEventObserver:
  * ON_RESUME — перекалибровка и register, ON_PAUSE — unregister.
  */

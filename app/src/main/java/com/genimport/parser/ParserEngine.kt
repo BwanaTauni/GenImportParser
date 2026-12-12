@@ -124,114 +124,206 @@ object ParserEngine {
         // Читаем базу до сетевых запросов: она нужна для миграции и сравнения цен.
         val existing = CatalogStorage.load(context)
         val fallback = sortByDiscount(existing)
+        val isInitialSeed = existing.isEmpty()
+        val previousByUrl = existing.associateBy { it.url }
 
-        onProgress(ParseProgress(message = "Загрузка главной страницы…"))
+        // С этого момента консоль показывает живую строку прогресса.
+        // finally гарантированно её сбрасывает, чем бы дело ни кончилось.
+        try {
 
-        val home: Document? = try {
-            newConnection(CatalogConfig.BASE_URL).get()
-        } catch (e: Exception) {
-            null
-        }
-        if (home == null) {
-            onProgress(
-                ParseProgress(
-                    productsFound = fallback.size,
-                    message = "Не удалось загрузить главную страницу"
-                )
-            )
-            return@withContext fallback
-        }
+            onProgress(ParseProgress(message = "Загрузка главной страницы…"))
+            EventLog.liveStatus = "Загрузка главной страницы…"
 
-        val categories = collectCategories(home)
-        if (categories.isEmpty()) {
-            onProgress(
-                ParseProgress(
-                    productsFound = fallback.size,
-                    message = "Категории каталога не найдены"
-                )
-            )
-            return@withContext fallback
-        }
-
-        val collected = mutableListOf<Product>()
-        val globalSeen = HashSet<String>()
-
-        categories.forEachIndexed { index, category ->
-            val categorySeen = HashSet<String>()
-            var page = 1
-
-            while (page <= CatalogConfig.MAX_PAGES_PER_CATEGORY) {
-                val pageUrl = buildPageUrl(category.url, page)
+            val home: Document? = try {
+                newConnection(CatalogConfig.BASE_URL).get()
+            } catch (e: Exception) {
+                null
+            }
+            if (home == null) {
                 onProgress(
                     ParseProgress(
-                        categoryIndex = index + 1,
-                        categoryCount = categories.size,
-                        categoryTitle = category.title,
-                        productsFound = collected.size,
-                        message = "Категория ${index + 1}/${categories.size}: ${category.title} · стр. $page"
+                        productsFound = fallback.size,
+                        message = "Не удалось загрузить главную страницу"
                     )
                 )
+                EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Главная страница недоступна", "база не изменена")
+                return@withContext fallback
+            }
 
-                delay(CatalogConfig.REQUEST_DELAY_MS)
+            val categories = collectCategories(home)
+            if (categories.isEmpty()) {
+                onProgress(
+                    ParseProgress(
+                        productsFound = fallback.size,
+                        message = "Категории каталога не найдены"
+                    )
+                )
+                EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Категории не найдены", "база не изменена")
+                return@withContext fallback
+            }
 
-                val document: Document? = try {
-                    newConnection(pageUrl).get()
-                } catch (e: Exception) {
-                    null
-                }
-                if (document == null) break
+            val collected = mutableListOf<Product>()
+            val globalSeen = HashSet<String>()
 
-                val cards = findCards(document)
-                if (cards.isEmpty()) break
+            categories.forEachIndexed { index, category ->
+                val categorySeen = HashSet<String>()
+                val categoryProducts = mutableListOf<Product>()
+                var page = 1
 
-                var addedOnPage = 0
-                for (card in cards) {
-                    val product = parseCard(card, pageUrl) ?: continue
-                    if (categorySeen.add(product.url)) {
-                        addedOnPage++
-                        if (globalSeen.add(product.url)) {
-                            collected.add(product)
+                while (page <= CatalogConfig.MAX_PAGES_PER_CATEGORY) {
+                    val pageUrl = buildPageUrl(category.url, page)
+                    EventLog.liveStatus = "Обновляю [${index + 1}/${categories.size}]: " +
+                        "${category.title} · стр. $page (${collected.size})"
+                    onProgress(
+                        ParseProgress(
+                            categoryIndex = index + 1,
+                            categoryCount = categories.size,
+                            categoryTitle = category.title,
+                            productsFound = collected.size,
+                            message = "Категория ${index + 1}/${categories.size}: ${category.title} · стр. $page"
+                        )
+                    )
+
+                    delay(CatalogConfig.REQUEST_DELAY_MS)
+
+                    val document: Document? = try {
+                        newConnection(pageUrl).get()
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (document == null) break
+
+                    val cards = findCards(document)
+                    if (cards.isEmpty()) break
+
+                    var addedOnPage = 0
+                    for (card in cards) {
+                        val product = parseCard(card, pageUrl) ?: continue
+                        if (categorySeen.add(product.url)) {
+                            addedOnPage++
+                            categoryProducts.add(product)
+                            if (globalSeen.add(product.url)) {
+                                collected.add(product)
+                            }
                         }
                     }
+
+                    // Отмечаем страницу как пройденную, чтобы живая строка
+                    // не замирала на последней странице категории.
+                    EventLog.liveStatus = "Обновляю [${index + 1}/${categories.size}]: " +
+                        "${category.title} · стр. $page (${collected.size})"
+
+                    // Пагинация упёрлась в повтор уже собранных карточек.
+                    if (addedOnPage == 0) break
+                    page++
                 }
 
-                // Пагинация упёрлась в повтор уже собранных карточек.
-                if (addedOnPage == 0) break
-                page++
+                // Отчёт по категории сразу после её обхода — до перехода к следующей.
+                reportCategoryChanges(category.title, categoryProducts, previousByUrl, isInitialSeed)
             }
-        }
 
-        if (collected.isEmpty()) {
+            if (collected.isEmpty()) {
+                onProgress(
+                    ParseProgress(
+                        categoryIndex = categories.size,
+                        categoryCount = categories.size,
+                        productsFound = fallback.size,
+                        message = "Товары не найдены, база не изменена"
+                    )
+                )
+                EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Товары не найдены", "база не изменена")
+                return@withContext fallback
+            }
+
+            val priceDropUrls = computePriceDropUrls(existing, collected)
+            val prepared = preserveUserState(existing, collected)
+            val merged = CatalogStorage.merge(existing, prepared, priceDropUrls)
+            CatalogStorage.save(context, merged)
+            val result = sortByDiscount(merged)
+
+            val newCount = result.count { product -> product.isNew }
+            val outOfStock = result.count { product -> !product.inStock }
             onProgress(
                 ParseProgress(
                     categoryIndex = categories.size,
                     categoryCount = categories.size,
-                    productsFound = fallback.size,
-                    message = "Товары не найдены, база не изменена"
+                    productsFound = result.size,
+                    priceDrops = priceDropUrls.size,
+                    message = "Готово: товаров ${result.size}, снижений цены ${priceDropUrls.size}, " +
+                        "новинок $newCount, нет в наличии $outOfStock"
                 )
             )
-            return@withContext fallback
+
+            if (isInitialSeed) {
+                // Первый прогон на пустой базе — одна строка вместо сотни «новинок».
+                EventLog.log(
+                    LogKind.INFO,
+                    "[БАЗА]",
+                    "Каталог наполнен",
+                    "всего ${result.size}, нет в наличии $outOfStock"
+                )
+            } else {
+                EventLog.log(
+                    LogKind.INFO,
+                    "[ПАРСЕР]",
+                    "Готово",
+                    "всего ${result.size}, снижений цены ${priceDropUrls.size}, новинок $newCount"
+                )
+            }
+            result
+        } finally {
+            // Живая строка живёт только на время прогона.
+            EventLog.liveStatus = null
+        }
+    }
+
+    /**
+     * Отчёт по одной категории сразу после её обхода. Пишет в консоль
+     * только то, что реально изменилось в этой категории: новые товары,
+     * новые скидки и позиции, которые закончились.
+     * На первом прогоне по пустой базе новинки не пишутся — иначе консоль
+     * забивается сотней строк; вместо этого будет одна сводка в конце.
+     */
+    private fun reportCategoryChanges(
+        categoryTitle: String,
+        found: List<Product>,
+        previousByUrl: Map<String, Product>,
+        isInitialSeed: Boolean
+    ) {
+        if (found.isEmpty()) return
+
+        val newItems = if (isInitialSeed) {
+            emptyList()
+        } else {
+            found.filter { product -> product.url !in previousByUrl }
+        }
+        val freshDiscounts = found.filter { product ->
+            val previous = previousByUrl[product.url] ?: return@filter false
+            product.discountPercent > previous.discountPercent
+        }
+        val goneOutOfStock = found.filter { product ->
+            val previous = previousByUrl[product.url] ?: return@filter false
+            previous.inStock && !product.inStock
         }
 
-        val priceDropUrls = computePriceDropUrls(existing, collected)
-        val prepared = preserveUserState(existing, collected)
-        val merged = CatalogStorage.merge(existing, prepared, priceDropUrls)
-        CatalogStorage.save(context, merged)
-        val result = sortByDiscount(merged)
+        if (newItems.isEmpty() && freshDiscounts.isEmpty() && goneOutOfStock.isEmpty()) return
 
-        val newCount = result.count { product -> product.isNew }
-        val outOfStock = result.count { product -> !product.inStock }
-        onProgress(
-            ParseProgress(
-                categoryIndex = categories.size,
-                categoryCount = categories.size,
-                productsFound = result.size,
-                priceDrops = priceDropUrls.size,
-                message = "Готово: товаров ${result.size}, снижений цены ${priceDropUrls.size}, " +
-                    "новинок $newCount, нет в наличии $outOfStock"
+        EventLog.log(LogKind.INFO, "[КАТЕГ]", categoryTitle, "изменения: ${found.size} поз.")
+
+        newItems.forEach { product ->
+            EventLog.log(LogKind.NEW_ITEM, "[НОВИНКА]", product.subGroupName, product.title)
+        }
+        freshDiscounts.forEach { product ->
+            EventLog.log(
+                LogKind.PRICE_DROP,
+                "[СКИДКА]",
+                product.subGroupName,
+                "-${product.discountPercent}% (${formatPrice(product.currentPrice)})"
             )
-        )
-        result
+        }
+        goneOutOfStock.forEach { product ->
+            EventLog.log(LogKind.INFO, "[НАЛИЧИЕ]", product.subGroupName, "закончился")
+        }
     }
 
     /**

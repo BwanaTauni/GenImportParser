@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -449,10 +450,14 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     var fullKey by remember { mutableStateOf<String?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var groupDialogFor by remember { mutableStateOf<Product?>(null) }
+    var showGroupManager by remember { mutableStateOf(false) }
+    var groupTree by remember { mutableStateOf(CustomGroupTree.Snapshot()) }
+    var expandedSubCategories by remember { mutableStateOf(emptySet<String>()) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { CatalogStorage.load(context) }
         products = loaded
+        groupTree = withContext(Dispatchers.IO) { CustomGroupTree.load(context) }
         EventLog.log(LogKind.INFO, "[БАЗА]", "Загружено позиций: ${loaded.size}")
     }
 
@@ -477,6 +482,33 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     fun applyStorage(block: () -> List<Product>) {
         scope.launch {
             products = withContext(Dispatchers.IO) { block() }
+        }
+    }
+
+    /** Перечитывает дерево групп после любой операции над ним. */
+    fun reloadTree() {
+        scope.launch {
+            groupTree = withContext(Dispatchers.IO) { CustomGroupTree.load(context) }
+        }
+    }
+
+    /**
+     * Действие над деревом групп: сразу пишет событие в консоль, затем
+     * на диске применяет block (он может вернуть новый каталог) и
+     * перечитывает файл custom_groups.json, чтобы UI увидел изменения.
+     */
+    fun runGroupChange(
+        logKind: LogKind,
+        prefix: String,
+        subject: String,
+        detail: String,
+        block: () -> List<Product>?
+    ) {
+        EventLog.log(logKind, prefix, subject, detail)
+        scope.launch {
+            val updated = withContext(Dispatchers.IO) { block() }
+            if (updated != null) products = updated
+            groupTree = withContext(Dispatchers.IO) { CustomGroupTree.load(context) }
         }
     }
 
@@ -628,13 +660,35 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     val grouped = visible.groupBy {
         it.groupName.ifBlank { AutoCategorizer.GROUP_OTHER }
     }
-    val groupOrder = AutoCategorizer.ALL_GROUPS +
-        grouped.keys.filterNot { it in AutoCategorizer.ALL_GROUPS }.sorted()
-    val visibleGroupNames = groupOrder.filter { grouped[it].orEmpty().isNotEmpty() }
+
+    // Пользовательские группы 1-го уровня из дерева живут даже пустыми:
+    // так видно, куда складывать товары, ещё до первого назначения.
+    val customGroupNames = groupTree.groups.map { it.name }
+    val treeGroupNames = customGroupNames
+        .filterNot { name -> AutoCategorizer.ALL_GROUPS.any { it.equals(name, true) } }
+    val hiddenBuiltIn = groupTree.hiddenBuiltInGroups
+
+    val builtInOrder = AutoCategorizer.ALL_GROUPS
+        .filterNot { group -> hiddenBuiltIn.any { it.equals(group, true) } }
+    val extraGroups = grouped.keys
+        .filterNot { key -> builtInOrder.any { it.equals(key, true) } }
+        .filterNot { key -> treeGroupNames.any { it.equals(key, true) } }
+        .sorted()
+
+    // Порядок: встроенные, затем пользовательские (в порядке дерева), затем прочие.
+    val groupOrder = builtInOrder + treeGroupNames + extraGroups
+    val visibleGroupNames = groupOrder.filter {
+        grouped[it].orEmpty().isNotEmpty() || treeGroupNames.any { name -> name == it }
+    }
     val allSubKeys = grouped.flatMap { (group, list) ->
         list.groupBy { it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER } }
             .filter { it.value.size > 1 }
             .map { "$group|${it.key}" }
+    }.toSet()
+    val allSubCategoryKeys = grouped.flatMap { (group, list) ->
+        list.mapNotNull { it.customSubCategory?.trim()?.takeIf { name -> name.isNotEmpty() } }
+            .distinct()
+            .map { child -> "$group|$child" }
     }.toSet()
 
     Box(
@@ -664,7 +718,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "GENIMPORT // CATALOG",
+                        text = "GENIMPORT",
                         color = ArenaDesign.Accent,
                         fontSize = 11.sp,
                         fontFamily = ArenaDesign.Mono,
@@ -718,7 +772,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     }
                     Box(
                         modifier = Modifier
-                            .width(84.dp)
+                            .width(66.dp)
                             .height(36.dp)
                             .arenaCard()
                             .clickable {
@@ -736,6 +790,21 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     ) {
                         Text(
                             text = "CSV",
+                            color = ArenaDesign.Accent,
+                            fontSize = 12.sp,
+                            fontFamily = ArenaDesign.Mono
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(80.dp)
+                            .height(36.dp)
+                            .arenaCard()
+                            .clickable { showGroupManager = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Группы",
                             color = ArenaDesign.Accent,
                             fontSize = 12.sp,
                             fontFamily = ArenaDesign.Mono
@@ -865,6 +934,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                             onClick = {
                                 collapsedGroups = visibleGroupNames.toSet()
                                 expandedSubGroups = emptySet()
+                                expandedSubCategories = emptySet()
                             }
                         )
                     }
@@ -875,6 +945,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                             onClick = {
                                 collapsedGroups = emptySet()
                                 expandedSubGroups = allSubKeys
+                                expandedSubCategories = allSubCategoryKeys
                             }
                         )
                     }
@@ -920,19 +991,26 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
 
             groupOrder.forEach { group ->
                 val groupProducts = grouped[group].orEmpty()
-                if (groupProducts.isEmpty()) return@forEach
+                val isEmptyCustom = groupProducts.isEmpty() &&
+                    treeGroupNames.any { name -> name == group }
+                if (groupProducts.isEmpty() && !isEmptyCustom) return@forEach
 
-                val subGroups = groupProducts.groupBy {
-                    it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER }
-                }
                 val collapsed = group in collapsedGroups
                 val archiveMode = filter == CatalogFilter.ARCHIVE
+
+                // Разбивка на 2-й пользовательский уровень и техническую подгруппу.
+                val bySubCategory = groupProducts.groupBy { product ->
+                    product.customSubCategory?.trim()?.takeIf { it.isNotEmpty() }
+                }
 
                 item(key = "group-$group") {
                     GroupHeader(
                         title = group,
                         positionCount = groupProducts.size,
-                        subGroupCount = subGroups.size,
+                        subGroupCount = groupProducts
+                            .map { it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER } }
+                            .distinct()
+                            .size,
                         collapsed = collapsed,
                         archiveMode = archiveMode,
                         onToggle = {
@@ -954,88 +1032,69 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 }
 
                 if (!collapsed) {
-                    subGroups.forEach { (subName, subProducts) ->
-                        val sortedSub = sortProducts(subProducts, sortMode)
-                        val subKey = "$group|$subName"
-                        val subFullKey = "sub|$subKey"
+                    // 2-й уровень: пользовательские подкатегории (Сушка -> Энергия).
+                    val namedSubs = bySubCategory.filterKeys { it != null }
+                    namedSubs.forEach { (subCategory, subProducts) ->
+                        val childName = subCategory.orEmpty()
+                        val childKey = "$group|$childName"
+                        val childExpanded = childKey in expandedSubCategories
+                        val childFullKey = "subcat|$childKey"
+                        val sortedChild = sortProducts(subProducts, sortMode)
 
-                        if (sortedSub.size == 1) {
-                            val singleItem = sortedSub.first()
-                            item(key = "single-$subKey") {
-                                CompactProductRow(
-                                    product = singleItem,
-                                    archiveMode = archiveMode,
-                                    actions = rowActionsFor(singleItem, archiveMode)
-                                )
-                            }
-                        } else {
-                            val expanded = subKey in expandedSubGroups
-                            item(key = "sub-$subKey") {
-                                SubGroupRow(
-                                    name = subName,
-                                    count = sortedSub.size,
-                                    expanded = expanded,
-                                    discountRange = discountRange(sortedSub),
-                                    maxPrice = formatPrice(sortedSub.maxOf { it.currentPrice }),
-                                    fullOpen = fullKey == subFullKey,
-                                    archiveMode = archiveMode,
-                                    newMode = filter == CatalogFilter.NEW,
-                                    onToggle = {
-                                        expandedSubGroups = if (expanded) {
-                                            expandedSubGroups - subKey
-                                        } else {
-                                            expandedSubGroups + subKey
-                                        }
-                                    },
-                                    onShowFull = { fullKey = subFullKey },
-                                    onDismissFull = { fullKey = null },
-                                    onArchive = {
-                                        EventLog.log(
-                                            LogKind.ARCHIVE,
-                                            "[АРХИВ]",
-                                            subName,
-                                            "подгруппа (${sortedSub.size} поз.)"
-                                        )
-                                        applyStorage {
-                                            CatalogStorage.setSubGroupArchived(context, group, subName, true)
-                                        }
-                                    },
-                                    onRestore = {
-                                        EventLog.log(
-                                            LogKind.RESTORE,
-                                            "[ВОССТ]",
-                                            subName,
-                                            "возвращено из архива"
-                                        )
-                                        applyStorage {
-                                            CatalogStorage.setSubGroupArchived(context, group, subName, false)
-                                        }
-                                    },
-                                    onDismissNew = {
-                                        EventLog.log(
-                                            LogKind.ARCHIVE,
-                                            "[НОВИНКИ]",
-                                            subName,
-                                            "убрано из списка новых"
-                                        )
-                                        applyStorage {
-                                            CatalogStorage.dismissSubGroupNew(context, group, subName)
-                                        }
+                        item(key = "subcat-$childKey") {
+                            SubCategoryHeader(
+                                name = childName,
+                                count = sortedChild.size,
+                                expanded = childExpanded,
+                                discountRange = discountRange(sortedChild),
+                                fullOpen = fullKey == childFullKey,
+                                onToggle = {
+                                    expandedSubCategories = if (childExpanded) {
+                                        expandedSubCategories - childKey
+                                    } else {
+                                        expandedSubCategories + childKey
                                     }
-                                )
-                            }
-                            if (expanded) {
-                                items(
-                                    items = sortedSub,
-                                    key = { "nested-${it.url}-$subKey" }
-                                ) { product ->
-                                    CompactProductRow(
-                                        product = product,
-                                        archiveMode = archiveMode,
-                                        actions = rowActionsFor(product, archiveMode, indent = 18.dp)
-                                    )
+                                },
+                                onShowFull = { fullKey = childFullKey },
+                                onDismissFull = { fullKey = null }
+                            )
+                        }
+
+                        if (childExpanded) {
+                            renderTechnicalLevel(
+                                group = group,
+                                indent = 18.dp,
+                                products = sortedChild,
+                                archiveMode = archiveMode,
+                                rowActionsFor = { item, mode, itemIndent ->
+                                    rowActionsFor(item, mode, itemIndent)
                                 }
-                            }
+                            )
+                        }
+                    }
+
+                    // Товары без пользовательской подкатегории — сразу на 2-м уровне.
+                    val ungraded = bySubCategory[null].orEmpty()
+                    renderTechnicalLevel(
+                        group = group,
+                        indent = 0.dp,
+                        products = ungraded,
+                        archiveMode = archiveMode,
+                        rowActionsFor = { item, mode, itemIndent ->
+                            rowActionsFor(item, mode, itemIndent)
+                        }
+                    )
+
+                    // Пустая пользовательская группа: место под товары видно заранее.
+                    if (groupProducts.isEmpty() && isEmptyCustom) {
+                        item(key = "empty-group-$group") {
+                            Text(
+                                text = "Пустая группа — назначьте товар долгим нажатием",
+                                color = ArenaDesign.TextMuted,
+                                fontSize = 10.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }
@@ -1045,33 +1104,306 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         // Компактный диалог ручной категории: открывается долгим нажатием на товар.
         GroupPickerDialog(
             product = groupDialogFor,
+            tree = groupTree,
             onDismiss = { groupDialogFor = null },
-            onPick = { item, group ->
-                EventLog.log(
-                    LogKind.MOVE,
-                    "[КАТЕГ]",
-                    item.subGroupName,
-                    "-> " + (group ?: "Авто (сброс ручной)")
-                )
+            onPick = { item, group, subCategory ->
+                val path = when {
+                    group == null -> "Авто (сброс ручной)"
+                    subCategory == null -> group
+                    else -> "$group -> $subCategory"
+                }
+                EventLog.log(LogKind.MOVE, "[КАТЕГ]", item.subGroupName, "-> $path")
                 groupDialogFor = null
-                applyStorage { CatalogStorage.setCustomGroup(context, item.url, group) }
+                applyStorage {
+                    CatalogStorage.assignCustomPath(context, item.url, group, subCategory)
+                }
+            },
+            onCreateGroup = { name, parent ->
+                runGroupChange(
+                    LogKind.MOVE,
+                    "[ГРУППА]",
+                    if (parent == null) name else "$parent -> $name",
+                    if (parent == null) "создана группа" else "создана подгруппа",
+                    block = {
+                        CatalogStorage.createCustomGroup(context, name, parent)
+                        null
+                    }
+                )
+            }
+        )
+
+        // Управление группами: создание, удаление, массовые сбросы.
+        GroupManagerDialog(
+            visible = showGroupManager,
+            tree = groupTree,
+            onDismiss = { showGroupManager = false },
+            onCreate = { name, parent ->
+                runGroupChange(
+                    LogKind.MOVE,
+                    "[ГРУППА]",
+                    if (parent == null) name else "$parent -> $name",
+                    if (parent == null) "создана группа" else "создана подгруппа",
+                    block = {
+                        CatalogStorage.createCustomGroup(context, name, parent)
+                        null
+                    }
+                )
+            },
+            onDelete = { group, child ->
+                runGroupChange(
+                    LogKind.ARCHIVE,
+                    "[ГРУППА]",
+                    if (child == null) group else "$group -> $child",
+                    if (child == null) "удалена группа" else "удалена подгруппа",
+                    block = { CatalogStorage.deleteCustomGroup(context, group, child) }
+                )
+            },
+            onDeleteAll = {
+                runGroupChange(
+                    LogKind.ARCHIVE,
+                    "[ГРУППА]",
+                    "Все группы",
+                    "пользовательские группы удалены",
+                    block = { CatalogStorage.deleteAllCustomGroups(context) }
+                )
+            },
+            onResetAll = {
+                runGroupChange(
+                    LogKind.RESTORE,
+                    "[СБРОС]",
+                    "Все настройки",
+                    "каталог возвращён к автоматике",
+                    block = { CatalogStorage.resetAllCatalogSettings(context) }
+                )
             }
         )
     }
 }
 
 /**
- * Диалог ручной смены категории: все группы автокаталогизатора плюс
- * сброс на автоматическую раскладку. Оформление в стиле ArenaDesign:
- * непрозрачный фон, тонкая рамка, моноширинный шрифт.
+ * 3-й уровень каталога внутри группы: технические подгруппы вещества.
+ * Это нерасчленяемый контейнер товара, поэтому здесь только две ветки —
+ * одиночный товар или подгруппа со счётчиком, ценой и раскрытием.
+ */
+private fun LazyListScope.renderTechnicalLevel(
+    group: String,
+    indent: Dp,
+    products: List<Product>,
+    archiveMode: Boolean,
+    rowActionsFor: (Product, Boolean, Dp) -> RowActions
+) {
+    if (products.isEmpty()) return
+    val subGroups = products.groupBy {
+        it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER }
+    }
+    subGroups.forEach { (subName, subProducts) ->
+        val sortedSub = subProducts.sortedByDescending { it.discountPercent }
+        if (sortedSub.size == 1) {
+            val singleItem = sortedSub.first()
+            item(key = "single-$group|$subName|${singleItem.url}") {
+                CompactProductRow(
+                    product = singleItem,
+                    archiveMode = archiveMode,
+                    actions = rowActionsFor(singleItem, archiveMode, indent)
+                )
+            }
+        } else {
+            // Подгруппу раскрывает сама строка SubGroupRow через свой state-хуки,
+            // поэтому здесь используется только компактная строка со счётчиком.
+            item(key = "sub-$group|$subName") {
+                TechnicalSubGroupRow(
+                    name = subName,
+                    products = sortedSub,
+                    indent = indent,
+                    archiveMode = archiveMode,
+                    rowActionsFor = rowActionsFor
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Компактная строка технической подгруппы с локальным раскрытием:
+ * своё состояние на каждый экземпляр, чтобы не держать ключи в экране.
+ */
+@Composable
+private fun TechnicalSubGroupRow(
+    name: String,
+    products: List<Product>,
+    indent: Dp,
+    archiveMode: Boolean,
+    rowActionsFor: (Product, Boolean, Dp) -> RowActions
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier = Modifier.padding(start = indent)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp)
+                .height(40.dp)
+                .arenaCard()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (expanded) "▼" else "▸",
+                color = ArenaDesign.Accent,
+                fontSize = 11.sp,
+                fontFamily = ArenaDesign.Mono,
+                modifier = Modifier.width(14.dp)
+            )
+            FadingText(
+                text = name,
+                color = ArenaDesign.TextPrimary,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "(${products.size})",
+                color = ArenaDesign.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = discountRange(products),
+                color = if (discountRange(products) == "—") ArenaDesign.TextMuted else ArenaDesign.Danger,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = formatPrice(products.maxOf { it.currentPrice }),
+                color = ArenaDesign.Accent,
+                fontSize = 10.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 1
+            )
+        }
+        if (expanded) {
+            products.forEach { product ->
+                CompactProductRow(
+                    product = product,
+                    archiveMode = archiveMode,
+                    actions = rowActionsFor(product, archiveMode, indent + 12.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Заголовок пользовательской подкатегории 2-го уровня: «└ ▼ Энергия».
+ * Скидка, количество и цена — те же, что у технической подгруппы,
+ * поэтому строка читается как естественное продолжение дерева.
+ */
+@Composable
+private fun SubCategoryHeader(
+    name: String,
+    count: Int,
+    expanded: Boolean,
+    discountRange: String,
+    fullOpen: Boolean,
+    onToggle: () -> Unit,
+    onShowFull: () -> Unit,
+    onDismissFull: () -> Unit
+) {
+    LaunchedEffect(fullOpen) {
+        if (fullOpen) {
+            delay(5000L)
+            onDismissFull()
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp)
+            .animateContentSize()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .clip(ArenaDesign.Shape)
+                .background(ArenaDesign.Accent.copy(alpha = 0.06f))
+                .border(BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.28f)), ArenaDesign.Shape)
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "└",
+                color = ArenaDesign.Accent.copy(alpha = 0.75f),
+                fontSize = 11.sp,
+                fontFamily = ArenaDesign.Mono,
+                modifier = Modifier.width(12.dp)
+            )
+            Text(
+                text = if (expanded) "▼" else "▸",
+                color = ArenaDesign.Accent,
+                fontSize = 10.sp,
+                fontFamily = ArenaDesign.Mono,
+                modifier = Modifier.width(12.dp)
+            )
+            FadingText(
+                text = name,
+                color = ArenaDesign.Accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "($count)",
+                color = ArenaDesign.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = discountRange,
+                color = if (discountRange == "—") ArenaDesign.TextMuted else ArenaDesign.Danger,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            ExpandArrow(onClick = onShowFull)
+        }
+        AnimatedVisibility(
+            visible = fullOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart)
+        ) {
+            FullTextPlate(
+                title = name,
+                summary = "Подкатегория: $count поз. · скидка $discountRange",
+                meta = "",
+                alpha = 1f,
+                onDismiss = onDismissFull
+            )
+        }
+    }
+}
+
+/**
+ * Диалог ручной смены категории: любые ветки «Группа -> Подгруппа»,
+ * встроенные группы, сброс на «Авто» и быстрая кнопка «+ Новая группа».
+ * Оформление в стиле ArenaDesign: непрозрачный фон, тонкая рамка, mono.
  */
 @Composable
 private fun GroupPickerDialog(
     product: Product?,
+    tree: CustomGroupTree.Snapshot,
     onDismiss: () -> Unit,
-    onPick: (Product, String?) -> Unit
+    onPick: (Product, String?, String?) -> Unit,
+    onCreateGroup: (String, String?) -> Unit
 ) {
     val current = product ?: return
+    var newGroupMode by remember { mutableStateOf(false) }
+    var newGroupName by remember { mutableStateOf("") }
+    var newGroupParent by remember { mutableStateOf<String?>(null) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = ArenaDesign.Surface,
@@ -1090,11 +1422,55 @@ private fun GroupPickerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 340.dp)
+                    .heightIn(max = 400.dp)
                     .verticalScroll(rememberScrollState())
             ) {
+                // Пользовательские ветки «Группа -> Подгруппа».
+                tree.groups.forEach { node ->
+                    val isCurrentGroup = node.name.equals(current.customGroup.orEmpty(), true)
+                    Text(
+                        text = node.name,
+                        color = if (isCurrentGroup && current.customSubCategory == null) {
+                            ArenaDesign.Accent
+                        } else {
+                            ArenaDesign.TextPrimary
+                        },
+                        fontSize = 12.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(ArenaDesign.Shape)
+                            .clickable { onPick(current, node.name, null) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
+                    )
+                    node.children.forEach { child ->
+                        val childActive = isCurrentGroup &&
+                            child.equals(current.customSubCategory.orEmpty(), true)
+                        Text(
+                            text = "└ $child",
+                            color = if (childActive) ArenaDesign.Accent else ArenaDesign.TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = ArenaDesign.Mono,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(ArenaDesign.Shape)
+                                .clickable { onPick(current, node.name, child) }
+                                .padding(start = 18.dp, end = 8.dp, top = 7.dp, bottom = 7.dp)
+                        )
+                    }
+                }
+
+                if (tree.groups.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                // Встроенные группы автокаталогизатора.
                 AutoCategorizer.ALL_GROUPS.forEach { group ->
-                    val active = group == current.groupName
+                    val active = current.customGroup == null && group == current.groupName
                     Text(
                         text = group,
                         color = if (active) ArenaDesign.Accent else ArenaDesign.TextPrimary,
@@ -1105,12 +1481,102 @@ private fun GroupPickerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(ArenaDesign.Shape)
-                            .clickable { onPick(current, group) }
-                            .padding(horizontal = 8.dp, vertical = 9.dp)
+                            .clickable { onPick(current, group, null) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
                     )
                 }
-                Spacer(Modifier.height(4.dp))
-                TextButton(onClick = { onPick(current, null) }) {
+
+                Spacer(Modifier.height(6.dp))
+
+                if (newGroupMode) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        BasicTextField(
+                            value = newGroupName,
+                            onValueChange = { newGroupName = it },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 12.sp,
+                                color = ArenaDesign.TextPrimary,
+                                fontFamily = ArenaDesign.Mono
+                            ),
+                            cursorBrush = SolidColor(ArenaDesign.Accent),
+                            decorationBox = { inner ->
+                                if (newGroupName.isEmpty()) {
+                                    Text(
+                                        text = "Название группы",
+                                        color = ArenaDesign.TextMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = ArenaDesign.Mono
+                                    )
+                                }
+                                inner()
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    // Родитель новой группы: верхний уровень или одна из групп.
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        QuietChip(
+                            text = "Верхний уровень",
+                            active = newGroupParent == null,
+                            onClick = { newGroupParent = null }
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(tree.groups, key = { "parent-${it.name}" }) { node ->
+                            QuietChip(
+                                text = node.name,
+                                active = newGroupParent == node.name,
+                                onClick = { newGroupParent = node.name }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        QuietChip(
+                            text = "Создать и переместить",
+                            active = true,
+                            onClick = {
+                                val name = newGroupName.trim()
+                                if (name.isNotEmpty()) {
+                                    onCreateGroup(name, newGroupParent)
+                                    onPick(current, newGroupParent ?: name, if (newGroupParent == null) null else name)
+                                    newGroupName = ""
+                                    newGroupMode = false
+                                }
+                            }
+                        )
+                        QuietChip(
+                            text = "Отмена",
+                            active = false,
+                            onClick = {
+                                newGroupMode = false
+                                newGroupName = ""
+                            }
+                        )
+                    }
+                } else {
+                    TextButton(onClick = { newGroupMode = true }) {
+                        Text(
+                            text = "+ Новая группа",
+                            color = ArenaDesign.Accent,
+                            fontSize = 12.sp,
+                            fontFamily = ArenaDesign.Mono
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(2.dp))
+                TextButton(onClick = { onPick(current, null, null) }) {
                     Text(
                         text = "Авто (сбросить ручную)",
                         color = ArenaDesign.Gold,
@@ -1124,7 +1590,319 @@ private fun GroupPickerDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(
-                    text = "Отмена",
+                    text = "Закрыть",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 12.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
+        }
+    )
+}
+
+/**
+ * Менеджер групп: создание групп/подгрупп, просмотр дерева и встроенных
+ * групп, удаление любого узла, массовые «Удалить все группы» и
+ * «Сбросить все настройки» с подтверждением. Каждое действие пишется
+ * в консоль событий через колбэки экрана.
+ */
+@Composable
+private fun GroupManagerDialog(
+    visible: Boolean,
+    tree: CustomGroupTree.Snapshot,
+    onDismiss: () -> Unit,
+    onCreate: (String, String?) -> Unit,
+    onDelete: (String, String?) -> Unit,
+    onDeleteAll: () -> Unit,
+    onResetAll: () -> Unit
+) {
+    if (!visible) return
+    var name by remember { mutableStateOf("") }
+    var parent by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteAll by remember { mutableStateOf(false) }
+    var confirmResetAll by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaDesign.Surface,
+        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
+        title = {
+            Text(
+                text = "Группы каталога",
+                color = ArenaDesign.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // ---------- Создание ----------
+                Text(
+                    text = "НОВАЯ ГРУППА / ПОДГРУППА",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 9.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BasicTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontSize = 12.sp,
+                            color = ArenaDesign.TextPrimary,
+                            fontFamily = ArenaDesign.Mono
+                        ),
+                        cursorBrush = SolidColor(ArenaDesign.Accent),
+                        decorationBox = { inner ->
+                            if (name.isEmpty()) {
+                                Text(
+                                    text = "Название",
+                                    color = ArenaDesign.TextMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = ArenaDesign.Mono
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Родитель: ${parent ?: "Верхний уровень"}",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+                Spacer(Modifier.height(3.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    item {
+                        QuietChip(
+                            text = "Верхний уровень",
+                            active = parent == null,
+                            onClick = { parent = null }
+                        )
+                    }
+                    items(tree.groups, key = { "mgr-parent-${it.name}" }) { node ->
+                        QuietChip(
+                            text = node.name,
+                            active = parent == node.name,
+                            onClick = { parent = node.name }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                QuietChip(
+                    text = "Создать",
+                    active = true,
+                    onClick = {
+                        val clean = name.trim()
+                        if (clean.isNotEmpty()) {
+                            onCreate(clean, parent)
+                            name = ""
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                // ---------- Дерево ----------
+                Text(
+                    text = "ПОЛЬЗОВАТЕЛЬСКИЕ ГРУППЫ",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 9.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+                Spacer(Modifier.height(3.dp))
+                if (tree.groups.isEmpty()) {
+                    Text(
+                        text = "Пока пусто",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+                tree.groups.forEach { node ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(30.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = node.name,
+                            color = ArenaDesign.TextPrimary,
+                            fontSize = 12.sp,
+                            fontFamily = ArenaDesign.Mono,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "×",
+                            color = ArenaDesign.Danger,
+                            fontSize = 15.sp,
+                            fontFamily = ArenaDesign.Mono,
+                            modifier = Modifier
+                                .clickable { onDelete(node.name, null) }
+                                .padding(horizontal = 8.dp)
+                        )
+                    }
+                    node.children.forEach { child ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "└ $child",
+                                color = ArenaDesign.TextMuted,
+                                fontSize = 11.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 14.dp)
+                            )
+                            Text(
+                                text = "×",
+                                color = ArenaDesign.Danger,
+                                fontSize = 14.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                modifier = Modifier
+                                    .clickable { onDelete(node.name, child) }
+                                    .padding(horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "ВСТРОЕННЫЕ ГРУППЫ",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 9.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+                Spacer(Modifier.height(3.dp))
+                AutoCategorizer.ALL_GROUPS.forEach { group ->
+                    val hidden = tree.hiddenBuiltInGroups.any { it.equals(group, true) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = group,
+                            color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.TextPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = ArenaDesign.Mono,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (hidden) "скрыта" else "×",
+                            color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.Danger,
+                            fontSize = if (hidden) 9.sp else 14.sp,
+                            fontFamily = ArenaDesign.Mono,
+                            modifier = if (hidden) {
+                                Modifier.padding(horizontal = 8.dp)
+                            } else {
+                                Modifier
+                                    .clickable { onDelete(group, null) }
+                                    .padding(horizontal = 8.dp)
+                            }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // ---------- Массовые действия с подтверждением ----------
+                if (confirmDeleteAll) {
+                    Text(
+                        text = "Удалить все пользовательские группы? Товары вернутся в автоматические группы.",
+                        color = ArenaDesign.Danger,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        QuietChip(
+                            text = "Да, удалить",
+                            active = true,
+                            onClick = {
+                                onDeleteAll()
+                                confirmDeleteAll = false
+                            }
+                        )
+                        QuietChip(
+                            text = "Отмена",
+                            active = false,
+                            onClick = { confirmDeleteAll = false }
+                        )
+                    }
+                } else if (confirmResetAll) {
+                    Text(
+                        text = "Сбросить ВСЁ: группы, архив, избранное, ручные категории?",
+                        color = ArenaDesign.Gold,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        QuietChip(
+                            text = "Да, сбросить",
+                            active = true,
+                            onClick = {
+                                onResetAll()
+                                confirmResetAll = false
+                            }
+                        )
+                        QuietChip(
+                            text = "Отмена",
+                            active = false,
+                            onClick = { confirmResetAll = false }
+                        )
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        QuietChip(
+                            text = "Удалить все группы",
+                            active = false,
+                            onClick = { confirmDeleteAll = true }
+                        )
+                        QuietChip(
+                            text = "Сбросить все настройки",
+                            active = false,
+                            onClick = { confirmResetAll = true }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Закрыть",
                     color = ArenaDesign.TextMuted,
                     fontSize = 12.sp,
                     fontFamily = ArenaDesign.Mono

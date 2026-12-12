@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Фон адаптивной иконки GenImport: графитовый #0B0E14 с техно-сеткой
+    и мягким радиальным свечением #131822 по центру.
+    Сетка — только тонкие линии 0.6dp в пределах безопасной зоны,
+    чтобы на маске любого лаунчера не появлялось артефактов на краях.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#0B0E14"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Радиальный акцент: от поверхности #131822 в центр тяжести. -->
+    <path
+        android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="52"
+                android:gradientRadius="58"
+                android:startColor="#33131822"
+                android:centerColor="#1A131822"
+                android:endColor="#000B0E14" />
+        </aapt:attr>
+    </path>
+
+    <!-- Техно-сетка: шаг 12dp, линии толщиной 0.6dp, приглушённый синий. -->
+    <path
+        android:pathData="M18,18h72v72h-72z"
+        android:strokeColor="#1A38BDF8"
+        android:strokeWidth="0.6"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M30,18v72M42,18v72M54,18v72M66,18v72M78,18v72"
+        android:strokeColor="#1438BDF8"
+        android:strokeWidth="0.6" />
+    <path
+        android:pathData="M18,30h72M18,42h72M18,54h72M18,66h72M18,78h72"
+        android:strokeColor="#1438BDF8"
+        android:strokeWidth="0.6" />
+
+    <!-- Узловые точки сетки на пересечениях ближе к центру. -->
+    <path
+        android:pathData="M42,42h0.9v0.9h-0.9zM66,42h0.9v0.9h-0.9zM42,66h0.9v0.9h-0.9zM66,66h0.9v0.9h-0.9z"
+        android:fillColor="#4038BDF8" />
+
+    <!-- Тонкая рамка безопасной зоны: едва заметный технический контур. -->
+    <path
+        android:pathData="M26,26h56v56h-56z"
+        android:strokeColor="#2238BDF8"
+        android:strokeWidth="0.5"
+        android:fillColor="#00000000" />
+
+</vector>

@@ -73,6 +73,13 @@ object EventLog {
     /** Единственный источник правды: Compose перерисовывается сам. */
     val entries = mutableStateListOf<LogEntry>()
 
+    /**
+     * Живая строка прогресса парсера. Пока значение не null, консоль
+     * показывает его последней технической строкой; парсер выставляет
+     * значение перед каждой страницей и обязан сбросить в null в finally.
+     */
+    var liveStatus by mutableStateOf<String?>(null)
+
     /** Добавляет событие и подрезает список до [MAX_ENTRIES] записей. */
     fun log(kind: LogKind, prefix: String, subject: String, detail: String = ""): LogEntry {
         val entry = LogEntry(
@@ -90,9 +97,10 @@ object EventLog {
         return entry
     }
 
-    /** Полная очистка журнала. */
+    /** Полная очистка журнала вместе с живой строкой прогресса. */
     fun clear() {
         entries.clear()
+        liveStatus = null
     }
 
     /** Сколько записей хранится сейчас (для диагностики). */
@@ -121,6 +129,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
     var expanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val entries = EventLog.entries
+    val liveStatus = EventLog.liveStatus
 
     // В свёрнутом виде держим на экране последние три записи.
     val visible = if (entries.size <= 3) entries.toList() else entries.takeLast(3)
@@ -138,15 +147,25 @@ fun EventConsole(modifier: Modifier = Modifier) {
             .arenaCard()
             .padding(horizontal = 8.dp, vertical = 4.dp)
     ) {
+        // Живая строка прогресса занимает отдельные 15.dp под логом.
+        val liveLines = if (liveStatus != null) 1 else 0
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (expanded) 202.dp else 46.dp)
+                .height(
+                    if (expanded) {
+                        202.dp + 15.dp * liveLines
+                    } else {
+                        46.dp + 15.dp * liveLines
+                    }
+                )
         ) {
             if (expanded) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 15.dp * liveLines),
                     contentPadding = PaddingValues(end = 28.dp, top = 2.dp, bottom = 2.dp),
                     verticalArrangement = Arrangement.Bottom
                 ) {
@@ -156,7 +175,9 @@ fun EventConsole(modifier: Modifier = Modifier) {
                 }
             } else {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 15.dp * liveLines),
                     verticalArrangement = Arrangement.Bottom
                 ) {
                     val alphas = listOf(0.45f, 0.75f, 1.0f)
@@ -165,6 +186,23 @@ fun EventConsole(modifier: Modifier = Modifier) {
                         LogLine(entry = entry, alpha = alpha)
                     }
                 }
+            }
+
+            // Живой прогресс парсера: техническая строка в самом низу блока.
+            if (liveStatus != null) {
+                Text(
+                    text = liveStatus,
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 9.5.sp,
+                    fontFamily = ArenaDesign.Mono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(end = 28.dp)
+                        .height(15.dp)
+                )
             }
 
             // Стрелка разворота в правом нижнем углу.

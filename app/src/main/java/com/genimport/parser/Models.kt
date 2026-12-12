@@ -24,6 +24,8 @@ data class Product(
     var isFavorite: Boolean = false,
     var isArchived: Boolean = false,
     var customGroup: String? = null,
+    /** Пользовательская подгруппа 2-го уровня внутри customGroup (например «Сармы»). */
+    var customSubCategory: String? = null,
     var lastUpdated: Long = 0L,
     var groupName: String = "",
     var subGroupName: String = "",
@@ -1077,6 +1079,7 @@ private data class ProductJson(
     var isFavorite: Boolean? = null,
     var isArchived: Boolean? = null,
     var customGroup: String? = null,
+    var customSubCategory: String? = null,
     var lastUpdated: Long? = null,
     var groupName: String? = null,
     var subGroupName: String? = null,
@@ -1096,6 +1099,7 @@ private data class ProductJson(
         isFavorite = isFavorite ?: false,
         isArchived = isArchived ?: false,
         customGroup = customGroup,
+        customSubCategory = customSubCategory,
         lastUpdated = lastUpdated ?: 0L,
         groupName = groupName.orEmpty(),
         subGroupName = subGroupName.orEmpty(),
@@ -1249,6 +1253,7 @@ object CatalogStorage {
                     isFavorite = previous.isFavorite,
                     isArchived = previous.isArchived,
                     customGroup = previous.customGroup,
+                    customSubCategory = previous.customSubCategory,
                     groupName = previous.customGroup?.trim()?.takeIf { it.isNotEmpty() }
                         ?: categorized.groupName,
                     subGroupName = categorized.subGroupName,
@@ -1366,6 +1371,7 @@ object CatalogStorage {
                 val classification = AutoCategorizer.categorize(product.title)
                 product.copy(
                     customGroup = manual,
+                    customSubCategory = if (manual == null) null else product.customSubCategory,
                     groupName = manual ?: classification.groupName,
                     subGroupName = classification.subGroupName,
                     aliasesAndSummary = classification.aliasesAndSummary
@@ -1379,6 +1385,323 @@ object CatalogStorage {
         updateAll(context) { product ->
             if (product.priceDropFlag) product.copy(priceDropFlag = false) else product
         }
+
+    // ---------------------------------------------------------------
+    // Пользовательская двухуровневая иерархия:
+    // Группа (customGroup) -> Подгруппа (customSubCategory) -> вещество.
+    // Дерево хранится отдельно от каталога в filesDir/custom_groups.json,
+    // поэтому удаление группы не задевает сами товары.
+    // ---------------------------------------------------------------
+
+    /**
+     * Создаёт пользовательскую группу 1-го уровня или подгруппу 2-го
+     * уровня внутри parentGroupName. Пустые имена игнорируются,
+     * дубликаты не создаются (сравнение без учёта регистра).
+     */
+    fun createCustomGroup(
+        context: Context,
+        groupName: String,
+        parentGroupName: String? = null
+    ): CustomGroupTree.Snapshot {
+        val name = groupName.trim()
+        val parent = parentGroupName?.trim()?.takeIf { it.isNotEmpty() }
+        if (name.isEmpty()) return CustomGroupTree.load(context)
+        val current = CustomGroupTree.load(context)
+
+        if (parent == null) {
+            val exists = current.groups.any { it.name.equals(name, ignoreCase = true) }
+            val hidden = current.hiddenBuiltInGroups - name
+            val updated = current.copy(
+                groups = if (exists) {
+                    current.groups
+                } else {
+                    current.groups + CustomGroupNode(name = name)
+                },
+                hiddenBuiltInGroups = hidden
+            )
+            CustomGroupTree.save(context, updated)
+            return updated
+        }
+
+        val parentNode = current.groups.firstOrNull { it.name.equals(parent, ignoreCase = true) }
+        val updated = if (parentNode == null) {
+            // Родителя нет в дереве — создаём его вместе с дочерней подгруппой.
+            current.copy(
+                groups = current.groups + CustomGroupNode(
+                    name = parent,
+                    children = listOf(name)
+                ),
+                hiddenBuiltInGroups = current.hiddenBuiltInGroups - parent
+            )
+        } else {
+            val childExists = parentNode.children.any { it.equals(name, ignoreCase = true) }
+            val newParent = if (childExists) {
+                parentNode
+            } else {
+                parentNode.copy(children = parentNode.children + name)
+            }
+            current.copy(
+                groups = current.groups.map { node ->
+                    if (node === parentNode) newParent else node
+                }
+            )
+        }
+        CustomGroupTree.save(context, updated)
+        return updated
+    }
+
+    /**
+     * Удаляет пользовательскую группу/подгруппу. Встроенную группу не
+     * удаляется физически — она уходит в hiddenBuiltInGroups, а её товары
+     * переводятся в архив. У товаров сбрасывается привязка customGroup /
+     * customSubCategory, группа пересчитывается автокаталогизатором.
+     */
+    fun deleteCustomGroup(
+        context: Context,
+        groupName: String,
+        childName: String? = null
+    ): List<Product> {
+        val target = groupName.trim()
+        val child = childName?.trim()?.takeIf { it.isNotEmpty() }
+        val tree = CustomGroupTree.load(context)
+        val node = tree.groups.firstOrNull { it.name.equals(target, ignoreCase = true) }
+
+        val updatedTree = when {
+            node != null && child != null -> {
+                val filtered = node.children.filterNot { it.equals(child, ignoreCase = true) }
+                tree.copy(
+                    groups = tree.groups.map { item ->
+                        if (item.name.equals(target, ignoreCase = true)) {
+                            item.copy(children = filtered)
+                        } else {
+                            item
+                        }
+                    }
+                )
+            }
+            node != null -> tree.copy(
+                groups = tree.groups.filterNot { it.name.equals(target, ignoreCase = true) }
+            )
+            else -> {
+                // Группа не пользовательская: значит встроенная — прячем её.
+                if (AutoCategorizer.ALL_GROUPS.any { it.equals(target, ignoreCase = true) }) {
+                    tree.copy(hiddenBuiltInGroups = tree.hiddenBuiltInGroups + target)
+                } else {
+                    tree
+                }
+            }
+        }
+        CustomGroupTree.save(context, updatedTree)
+        val builtInHidden = updatedTree.hiddenBuiltInGroups.any { it.equals(target, ignoreCase = true) }
+
+        return updateAll(context) { product ->
+            val inGroup = product.customGroup?.trim()?.equals(target, ignoreCase = true) == true ||
+                product.groupName.trim().equals(target, ignoreCase = true)
+            if (!inGroup) {
+                product
+            } else {
+                val dropChild = child == null ||
+                    product.customSubCategory?.trim()?.equals(child, ignoreCase = true) == true
+                if (!dropChild) {
+                    product
+                } else {
+                    val classification = AutoCategorizer.categorize(product.title)
+                    product.copy(
+                        customGroup = null,
+                        customSubCategory = null,
+                        groupName = classification.groupName,
+                        subGroupName = classification.subGroupName,
+                        aliasesAndSummary = classification.aliasesAndSummary
+                            .ifBlank { product.aliasesAndSummary },
+                        isArchived = if (builtInHidden) true else product.isArchived
+                    )
+                }
+            }
+        }
+    }
+
+    /** Удаляет все пользовательские группы и сбрасывает привязку у товаров. */
+    fun deleteAllCustomGroups(context: Context): List<Product> {
+        val tree = CustomGroupTree.load(context)
+        CustomGroupTree.save(context, tree.copy(groups = emptyList()))
+        return updateAll(context) { product ->
+            if (product.customGroup == null && product.customSubCategory == null) {
+                product
+            } else {
+                val classification = AutoCategorizer.categorize(product.title)
+                product.copy(
+                    customGroup = null,
+                    customSubCategory = null,
+                    groupName = classification.groupName,
+                    subGroupName = classification.subGroupName
+                )
+            }
+        }
+    }
+
+    /**
+     * Полный сброс пользовательских настроек каталога: ручные группы и
+     * подкатегории, архив, избранное, скрытые встроенные группы и дерево.
+     * Сами товары и история новинок остаются.
+     */
+    fun resetAllCatalogSettings(context: Context): List<Product> {
+        CustomGroupTree.save(context, CustomGroupTree.Snapshot())
+        return updateAll(context) { product ->
+            val classification = AutoCategorizer.categorize(product.title)
+            product.copy(
+                customGroup = null,
+                customSubCategory = null,
+                groupName = classification.groupName,
+                subGroupName = classification.subGroupName,
+                aliasesAndSummary = classification.aliasesAndSummary
+                    .ifBlank { product.aliasesAndSummary },
+                isArchived = false,
+                isFavorite = false,
+                priceDropFlag = false
+            )
+        }
+    }
+
+    /**
+     * Назначает товару связку «Группа -> Подгруппа» (1-й и 2-й уровень).
+     * Если groupName == null, товар возвращается к автоматической
+     * классификации, а подкатегория сбрасывается.
+     * Техническая подгруппа вещества (subGroupName) не меняется.
+     */
+    fun assignCustomPath(
+        context: Context,
+        url: String,
+        groupName: String?,
+        subCategoryName: String?
+    ): List<Product> {
+        val manualGroup = groupName?.trim()?.takeIf { it.isNotEmpty() }
+        val manualChild = subCategoryName?.trim()?.takeIf { it.isNotEmpty() }
+
+        // Дерево пополняется, чтобы назначенная связка сразу была видна в UI.
+        if (manualGroup != null) {
+            val tree = CustomGroupTree.load(context)
+            val exists = tree.groups.any { it.name.equals(manualGroup, ignoreCase = true) }
+            val withGroup = if (exists) {
+                tree
+            } else {
+                tree.copy(
+                    groups = tree.groups + CustomGroupNode(name = manualGroup),
+                    hiddenBuiltInGroups = tree.hiddenBuiltInGroups - manualGroup
+                )
+            }
+            if (manualChild != null) {
+                val node = withGroup.groups.firstOrNull {
+                    it.name.equals(manualGroup, ignoreCase = true)
+                }
+                if (node != null && node.children.none { it.equals(manualChild, ignoreCase = true) }) {
+                    CustomGroupTree.save(
+                        context,
+                        withGroup.copy(
+                            groups = withGroup.groups.map { item ->
+                                if (item.name.equals(manualGroup, ignoreCase = true)) {
+                                    item.copy(children = item.children + manualChild)
+                                } else {
+                                    item
+                                }
+                            }
+                        )
+                    )
+                } else {
+                    CustomGroupTree.save(context, withGroup)
+                }
+            } else {
+                CustomGroupTree.save(context, withGroup)
+            }
+        }
+
+        return updateAll(context) { product ->
+            if (product.url != url) {
+                product
+            } else {
+                val classification = AutoCategorizer.categorize(product.title)
+                product.copy(
+                    customGroup = manualGroup,
+                    customSubCategory = if (manualGroup == null) null else manualChild,
+                    groupName = manualGroup ?: classification.groupName,
+                    subGroupName = classification.subGroupName,
+                    aliasesAndSummary = classification.aliasesAndSummary
+                        .ifBlank { product.aliasesAndSummary }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Узел пользовательского дерева: группа 1-го уровня и её подгруппы
+ * 2-го уровня. Техническая подгруппа вещества сюда не попадает —
+ * она остаётся третьим, нерасчленяемым уровнем товара.
+ */
+data class CustomGroupNode(
+    val name: String,
+    val children: List<String> = emptyList()
+)
+
+/**
+ * Хранилище дерева пользовательских групп: filesDir/custom_groups.json.
+ * Отдельный файл, поэтому удаление групп не трогает каталог товаров,
+ * а повреждение файла дерева не ломает базу каталога.
+ */
+object CustomGroupTree {
+
+    /** Снимок дерева: группы + скрытые встроенные группы. */
+    data class Snapshot(
+        val groups: List<CustomGroupNode> = emptyList(),
+        val hiddenBuiltInGroups: Set<String> = emptySet()
+    )
+
+    private const val FILE_NAME = "custom_groups.json"
+    private val gson = GsonBuilder().setPrettyPrinting().create()
+    private val lock = Any()
+
+    fun file(context: Context): File = File(context.filesDir, FILE_NAME)
+
+    /** Читает дерево; отсутствующий или битый файл даёт пустой снимок. */
+    fun load(context: Context): Snapshot = synchronized(lock) {
+        val target = file(context)
+        if (!target.exists()) return Snapshot()
+        try {
+            val parsed = gson.fromJson(target.readText(Charsets.UTF_8), Snapshot::class.java)
+            if (parsed == null) Snapshot() else parsed
+        } catch (e: Exception) {
+            Snapshot()
+        }
+    }
+
+    /** Атомарная запись через временный файл: недописанный JSON не останется. */
+    fun save(context: Context, snapshot: Snapshot) {
+        synchronized(lock) {
+            val target = file(context)
+            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+            val json = gson.toJson(snapshot)
+            tmp.outputStream().bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(json)
+                writer.flush()
+            }
+            if (!tmp.renameTo(target)) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+    }
+
+    /** Список имён пользовательских групп 1-го уровня. */
+    fun groupNames(context: Context): List<String> = load(context).groups.map { it.name }
+
+    /** Подгруппы 2-го уровня конкретной пользовательской группы. */
+    fun childNames(context: Context, groupName: String): List<String> =
+        load(context).groups
+            .firstOrNull { it.name.equals(groupName, ignoreCase = true) }
+            ?.children
+            .orEmpty()
+
+    /** Встроенная группа скрыта пользователем. */
+    fun isHidden(context: Context, groupName: String): Boolean =
+        load(context).hiddenBuiltInGroups.any { it.equals(groupName, ignoreCase = true) }
 }
 
 private const val CSV_SEPARATOR = ';'
@@ -1398,7 +1721,7 @@ fun csvEscape(value: Any?): String {
 fun buildCsv(products: List<Product>): String = buildString {
     append(
         "ID;Название;Группа;Подгруппа;URL;Цена;Старая цена;Скидка %;" +
-            "Снижение цены;Избранное;В архиве;Группа (ручная);В наличии;" +
+            "Снижение цены;Избранное;В архиве;Группа (ручная);Подгруппа (ручная);В наличии;" +
             "Алиасы и описание;Найдено (timestamp);Новинка;Обновлено\n"
     )
     for (product in products) {
@@ -1414,6 +1737,7 @@ fun buildCsv(products: List<Product>): String = buildString {
         append(csvEscape(if (product.isFavorite) "Да" else "Нет")).append(CSV_SEPARATOR)
         append(csvEscape(if (product.isArchived) "Да" else "Нет")).append(CSV_SEPARATOR)
         append(csvEscape(product.customGroup.orEmpty())).append(CSV_SEPARATOR)
+        append(csvEscape(product.customSubCategory.orEmpty())).append(CSV_SEPARATOR)
         append(csvEscape(if (product.inStock) "Да" else "Нет")).append(CSV_SEPARATOR)
         append(csvEscape(product.aliasesAndSummary)).append(CSV_SEPARATOR)
         append(csvEscape(product.firstSeenAt)).append(CSV_SEPARATOR)
