@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -35,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,23 +45,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Random
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.PI
 import kotlin.math.max
 
 /**
@@ -75,25 +83,30 @@ data class CategorySegment(
 /** Пауза после остановки прокрутки, через которую скраббер прячется. */
 private const val HIDE_DELAY_MS = 1_200L
 
-/** Ширина зоны захвата и ширина самого сегмента. */
-private val ScrubberWidth = 26.dp
-private val SegmentWidth = 6.dp
-private val SegmentGap = 2.dp
-private val SegmentCorner = 2.dp
+/** Ширина сегмента вдали от линзы и на пике «волны». */
+private val SegmentBaseWidth = 4.dp
+private val SegmentPeakWidth = 11.dp
 
-/** Высота шкалы: 260.dp хватает на 12–15 категорий с запасом на палец. */
-private val ScrubberHeight = 260.dp
+/** Ширина сплошной подложки видимости: покрывает расширенные сегменты. */
+private val LensWidth = 13.dp
 
-/** Доля высоты шкалы, которую занимает окно видимости (линза). */
-private const val LENS_SHARE = 0.14f
+/** Радиус «волны расширения» (Dock-эффект). */
+private val WaveRadius = 75.dp
+
+/** Насколько выноска уходит влево от правого края шкалы. */
+private val CalloutShift = 168.dp
+
+/** Подпись категории: не шире этого значения и не мельче этого сегмента. */
+private val LabelMaxWidth = 72.dp
+private val LabelMinSegmentHeight = 11.dp
 
 /**
  * Тактильный секторизованный скроллер-карта категорий.
  *
- * Появляется справа только во время прокрутки каталога и плавно уезжает
- * через [HIDE_DELAY_MS] после её остановки. Сегменты пропорциональны
- * количеству товаров, линза едет с пружинной физикой, а перетаскивание
- * пальцем мгновенно прокручивает список к нужной категории.
+ * Шкала прижата к правому краю и занимает 85% высоты экрана. Сегменты
+ * пропорциональны количеству товаров; линза едет непрерывно, один-к-одному
+ * со скроллом списка, а перетаскивание пальцем ведёт каталог по каждому
+ * товару, а не только по заголовкам групп.
  * При смене сектора — виброотклик и/или синтезированный микро-щелчок,
  * если они включены в [AppSettings].
  */
@@ -133,9 +146,9 @@ fun CategoryScrubber(
 }
 
 /**
- * Сама шкала: сегменты, линза, жест и выноска.
- * Отдельный composable, чтобы анимация появления не пересоздавала
- * состояние жеста во время прокрутки.
+ * Шкала: непрерывная позиция, жест, волна расширения, подписи, выноска.
+ * Canvas прижат к правому краю, выноска лежит поверх со своим offset —
+ * поэтому при касании и перетаскивании дорожка остаётся на месте.
  */
 @Composable
 private fun ScrubberTrack(
@@ -146,37 +159,50 @@ private fun ScrubberTrack(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val clicker = rememberClickPlayer()
-
-    val totalItems = remember(segments) { max(1, segments.sumOf { it.itemCount }) }
-    val bounds = remember(segments, totalItems) { segmentBounds(segments, totalItems) }
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
 
     var trackHeightPx by remember { mutableIntStateOf(0) }
-    var dragSector by remember { mutableIntStateOf(-1) }
-    var lastEmittedSector by remember { mutableIntStateOf(-1) }
+    var dragFraction by remember { mutableFloatStateOf(-1f) }
+    var lastSector by remember { mutableIntStateOf(-1) }
+    var lastScrolledIndex by remember { mutableIntStateOf(-1) }
 
-    // Во время перетаскивания линза встаёт на сектор пальца, иначе —
-    // плавно следует за первым видимым элементом списка.
-    val idleCenter = visibleCenterFraction(listState, segments, totalItems)
-    val targetCenter = if (dragSector in bounds.indices) {
-        (bounds[dragSector].start + bounds[dragSector].endInclusive) / 2f
+    // --- Непрерывная позиция списка, один-к-одному со скроллом ----------
+    // Позиция = индекс первого видимого элемента + доля его прокрутки,
+    // поделённая на среднюю высоту видимых элементов: шкала реагирует
+    // даже когда строки товаров высокие и прокрутка идёт рывками по одной.
+    val visibleInfos = listState.layoutInfo.visibleItemsInfo
+    val averageItemHeight = if (visibleInfos.isEmpty()) {
+        1f
     } else {
-        idleCenter
+        visibleInfos.sumOf { it.size }.toFloat() / visibleInfos.size
     }
-    val animatedCenter by animateFloatAsState(
-        targetValue = targetCenter,
+    val scrollFraction = if (averageItemHeight <= 0f) {
+        0f
+    } else {
+        (listState.firstVisibleItemScrollOffset / averageItemHeight).coerceIn(0f, 1f)
+    }
+    val listPosition = listState.firstVisibleItemIndex + scrollFraction
+    val totalLazyItems = listState.layoutInfo.totalItemsCount
+
+    val idleFraction = fractionForListPosition(listPosition, segments, totalLazyItems)
+    // Пока палец на шкале — линза под пальцем, иначе следует за скроллом.
+    val targetFraction = if (dragFraction >= 0f) dragFraction else idleFraction
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
         label = "scrubber-lens"
     )
 
-    val currentSector = sectorForFraction(animatedCenter, bounds)
+    val currentSector = sectorForFraction(animatedFraction, segments)
     val currentSegment = segments.getOrNull(currentSector)
     val nextSegment = segments.getOrNull(currentSector + 1)
 
-    // Виброотклик и щелчок — строго на смене сектора, а не каждый кадр.
-    LaunchedEffect(currentSector, dragSector) {
-        if (dragSector < 0 || currentSector < 0) return@LaunchedEffect
-        if (currentSector == lastEmittedSector) return@LaunchedEffect
-        lastEmittedSector = currentSector
+    // Виброотклик и щелчок — по факту смены сектора во время жеста.
+    LaunchedEffect(currentSector) {
+        if (currentSector < 0 || dragFraction < 0f) return@LaunchedEffect
+        if (currentSector == lastSector) return@LaunchedEffect
+        lastSector = currentSector
         if (AppSettings.hapticEnabled) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
@@ -185,76 +211,370 @@ private fun ScrubberTrack(
         }
     }
 
-    Box {
+    val trackHeightDp = with(density) { trackHeightPx.toDp() }
+    val calloutY = (trackHeightDp * animatedFraction.coerceIn(0f, 1f))
+        .coerceAtMost((trackHeightDp - 40.dp).coerceAtLeast(0.dp))
+
+    Box(
+        modifier = Modifier
+            .fillMaxHeight(0.85f)
+            .width(LensWidth)
+    ) {
         Canvas(
             modifier = Modifier
-                .width(ScrubberWidth)
-                .height(ScrubberHeight)
+                .align(Alignment.CenterEnd)
+                .width(LensWidth)
+                .fillMaxHeight()
                 .onSizeChanged { trackHeightPx = it.height }
-                .pointerInput(segments, bounds) {
+                .pointerInput(segments, totalLazyItems) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
 
-                        // Касание = мгновенный переход к категории под пальцем.
-                        val initial = sectorForFraction(
-                            yToFraction(down.position.y, trackHeightPx),
-                            bounds
-                        )
-                        dragSector = initial
-                        lastEmittedSector = -1
+                        // Касание в любую точку шкалы сразу переводит список туда.
+                        val fraction = yToFraction(down.position.y, trackHeightPx)
+                        dragFraction = fraction
+                        lastSector = -1
+                        lastScrolledIndex = -1
                         onDragActiveChange(true)
                         scope.launch {
-                            jumpToSegment(listState, segments, initial)
+                            scrollToFraction(
+                                listState = listState,
+                                segments = segments,
+                                fraction = fraction,
+                                totalLazyItems = totalLazyItems,
+                                lastIndex = { lastScrolledIndex },
+                                onIndex = { lastScrolledIndex = it }
+                            )
                         }
 
                         drag(down.id) { change ->
                             change.consume()
-                            val sector = sectorForFraction(
-                                yToFraction(change.position.y, trackHeightPx),
-                                bounds
-                            )
-                            if (sector != dragSector) {
-                                dragSector = sector
+                            val next = yToFraction(change.position.y, trackHeightPx)
+                            if (next != dragFraction) {
+                                dragFraction = next
                                 scope.launch {
-                                    jumpToSegment(listState, segments, sector)
+                                    scrollToFraction(
+                                        listState = listState,
+                                        segments = segments,
+                                        fraction = next,
+                                        totalLazyItems = totalLazyItems,
+                                        lastIndex = { lastScrolledIndex },
+                                        onIndex = { lastScrolledIndex = it }
+                                    )
                                 }
                             }
                         }
 
-                        dragSector = -1
-                        lastEmittedSector = -1
+                        dragFraction = -1f
+                        lastSector = -1
+                        lastScrolledIndex = -1
                         onDragActiveChange(false)
                     }
                 }
         ) {
-            drawScrubberSegments(bounds, animatedCenter, currentSector)
+            drawScrubber(
+                segments = segments,
+                lensFraction = animatedFraction,
+                trackHeightPx = trackHeightPx
+            )
+            drawSegmentLabels(
+                segments = segments,
+                trackHeightPx = trackHeightPx,
+                textMeasurer = textMeasurer
+            )
         }
 
-        // Выноска: крупно текущая категория, мелко — следующая.
+        // Выноска поверх: своё смещение, дорожку не сдвигает.
         val calloutSegment = currentSegment
         AnimatedVisibility(
-            visible = dragSector >= 0 && calloutSegment != null,
+            visible = dragFraction >= 0f && calloutSegment != null,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopStart)
+            modifier = Modifier.align(Alignment.TopEnd)
         ) {
             if (calloutSegment != null) {
-                val shift = (animatedCenter.coerceIn(0f, 1f) * 0.62f * ScrubberHeight.value).dp
                 ScrubberCallout(
                     current = calloutSegment,
                     next = nextSegment,
-                    modifier = Modifier.offset(x = (-160).dp, y = shift)
+                    modifier = Modifier.offset(x = -CalloutShift, y = calloutY)
                 )
             }
         }
     }
 }
 
+/** Границы группы в единицах Lazy-индекса: от её заголовка до следующей группы. */
+private fun segmentSpan(
+    segments: List<CategorySegment>,
+    index: Int,
+    totalLazyItems: Int
+): Int {
+    val start = segments[index].firstLazyIndex
+    val nextFirst = if (index + 1 < segments.size) {
+        segments[index + 1].firstLazyIndex
+    } else {
+        if (totalLazyItems > start) totalLazyItems else start + 1
+    }
+    return max(1, nextFirst - start)
+}
+
+/** Доля шкалы, где начинается сегмент, и его высота в долях 0f..1f. */
+private fun segmentRange(
+    segments: List<CategorySegment>,
+    index: Int
+): ClosedFloatingPointRange<Float> {
+    val totalItems = max(1, segments.sumOf { it.itemCount })
+    var consumed = 0
+    segments.forEachIndexed { i, segment ->
+        if (i == index) {
+            val start = consumed / totalItems.toFloat()
+            return start..(start + segment.itemCount.toFloat() / totalItems.toFloat())
+        }
+        consumed += segment.itemCount
+    }
+    return 0f..0f
+}
+
 /**
- * Выноска в стиле ArenaDesign: акцентная текущая категория, счётчик
- * и следующая категория моноширинным мелким текстом.
+ * Непрерывная доля 0f..1f шкалы для позиции списка.
+ *
+ * Доля прокрутки внутри группы считается по её реальному диапазону
+ * Lazy-индексов и маппится в высоту сегмента. Так линза движется плавно,
+ * без прыжков на границах категорий.
  */
+private fun fractionForListPosition(
+    listPosition: Float,
+    segments: List<CategorySegment>,
+    totalLazyItems: Int
+): Float {
+    if (segments.isEmpty()) return 0f
+    val totalItems = max(1, segments.sumOf { it.itemCount })
+    var consumed = 0
+    segments.forEachIndexed { index, segment ->
+        val span = segmentSpan(segments, index, totalLazyItems)
+        val range = segmentRange(segments, index)
+        val startIndex = segment.firstLazyIndex
+        val endIndex = startIndex + span
+        val isLast = index == segments.lastIndex
+        if (listPosition < endIndex || isLast) {
+            val inside = ((listPosition - startIndex) / span.toFloat()).coerceIn(0f, 1f)
+            return (range.start + (range.endInclusive - range.start) * inside).coerceIn(0f, 1f)
+        }
+        consumed += segment.itemCount
+    }
+    return if (consumed >= totalItems) 1f else 0f
+}
+
+/** Доля 0f..1f → коэффициент волны: 1 на пике, 0 за радиусом действия. */
+private fun waveForFraction(
+    segmentCenter: Float,
+    lensCenter: Float,
+    trackHeightPx: Int,
+    wavePx: Float
+): Float {
+    if (trackHeightPx <= 0 || wavePx <= 0f) return 0f
+    val distancePx = abs(segmentCenter - lensCenter) * trackHeightPx
+    if (distancePx >= wavePx) return 0f
+    val phase = PI * (distancePx / wavePx).toDouble()
+    return (0.5 * (1.0 + cos(phase))).toFloat().coerceIn(0f, 1f)
+}
+
+/** Индекс сектора под долей 0f..1f. */
+private fun sectorForFraction(
+    fraction: Float,
+    segments: List<CategorySegment>
+): Int {
+    if (segments.isEmpty()) return -1
+    val clamped = fraction.coerceIn(0f, 0.9999f)
+    segments.indices.forEach { index ->
+        val range = segmentRange(segments, index)
+        if (clamped >= range.start && clamped < range.endInclusive) return index
+    }
+    return segments.lastIndex
+}
+
+/** Координата пальца переводится в долю высоты шкалы. */
+private fun yToFraction(y: Float, trackHeightPx: Int): Float {
+    if (trackHeightPx <= 0) return 0f
+    return (y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+}
+
+/**
+ * Доля шкалы → точная позиция списка. Палец внутри сектора ведёт список
+ * по товарам этого сектора: firstLazyIndex + offsetInGroup.
+ */
+private suspend fun scrollToFraction(
+    listState: LazyListState,
+    segments: List<CategorySegment>,
+    fraction: Float,
+    totalLazyItems: Int,
+    lastIndex: () -> Int,
+    onIndex: (Int) -> Unit
+) {
+    if (segments.isEmpty()) return
+    val clamped = fraction.coerceIn(0f, 0.9999f)
+    segments.indices.forEach { index ->
+        val range = segmentRange(segments, index)
+        if (clamped >= range.start && clamped < range.endInclusive) {
+            val span = segmentSpan(segments, index, totalLazyItems)
+            val share = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+            val inside = ((clamped - range.start) / share).coerceIn(0f, 1f)
+            val position = segments[index].firstLazyIndex + inside * span
+            val targetIndex = position.toInt().coerceAtLeast(0)
+            if (targetIndex != lastIndex() && listState.layoutInfo.totalItemsCount > targetIndex) {
+                onIndex(targetIndex)
+                listState.scrollToItem(targetIndex)
+            }
+            return
+        }
+    }
+}
+
+/**
+ * Сегменты, «волна расширения» и сплошная подложка видимости.
+ * Сегменты — острые прямоугольники у правого края; ширина растёт по
+ * косинусной кривой к пику у линзы; линза — прямоугольник без обводки.
+ */
+private fun DrawScope.drawScrubber(
+    segments: List<CategorySegment>,
+    lensFraction: Float,
+    trackHeightPx: Int
+) {
+    if (trackHeightPx <= 0 || segments.isEmpty()) return
+    val basePx = SegmentBaseWidth.toPx()
+    val peakPx = SegmentPeakWidth.toPx()
+    val lensPx = LensWidth.toPx()
+    val wavePx = WaveRadius.toPx()
+    val gap = 1.5.dp.toPx()
+    val height = size.height
+    val lensCenter = lensFraction.coerceIn(0f, 1f)
+    val currentSector = sectorForFraction(lensCenter, segments)
+
+    // Сплошная полупрозрачная подложка видимости — без рамок и скруглений.
+    val lensHeight = (height * 0.10f).coerceAtLeast(12.dp.toPx())
+    val lensTop = (lensCenter * height - lensHeight / 2f)
+        .coerceIn(0f, (height - lensHeight).coerceAtLeast(0f))
+    drawRect(
+        color = ArenaDesign.Accent.copy(alpha = 0.16f),
+        topLeft = Offset(size.width - lensPx, lensTop),
+        size = Size(lensPx, lensHeight)
+    )
+
+    segments.indices.forEach { index ->
+        val range = segmentRange(segments, index)
+        val top = range.start * height
+        val bottom = range.endInclusive * height - gap
+        if (bottom <= top) return@forEach
+        val center = ((top + bottom) / 2f) / height
+        val wave = waveForFraction(center, lensCenter, trackHeightPx, wavePx)
+        val width = basePx + (peakPx - basePx) * wave
+        // Базовая прозрачность тише, активный сектор заметнее втрое.
+        val alpha = if (index == currentSector) 0.45f else 0.22f
+        drawRect(
+            color = ArenaDesign.Accent.copy(alpha = alpha),
+            topLeft = Offset(size.width - width, top),
+            size = Size(width, bottom - top)
+        )
+    }
+}
+
+/**
+ * Крохотные подписи категорий слева от сегментов: 7.sp mono на подложке
+ * с едва заметной непрозрачностью, по центру своего сегмента.
+ * Рисуются только для сегментов не ниже [LabelMinSegmentHeight].
+ */
+private fun DrawScope.drawSegmentLabels(
+    segments: List<CategorySegment>,
+    trackHeightPx: Int,
+    textMeasurer: TextMeasurer
+) {
+    if (trackHeightPx <= 0 || segments.isEmpty()) return
+    val height = size.height
+    val gap = 1.5.dp.toPx()
+    val minSegmentPx = LabelMinSegmentHeight.toPx()
+    val labelWidthPx = LabelMaxWidth.toPx()
+    val platePadH = 3.dp.toPx()
+    val platePadV = 1.dp.toPx()
+    val textStyle = TextStyle(
+        color = ArenaDesign.TextMuted,
+        fontSize = 7.sp,
+        fontFamily = ArenaDesign.Mono
+    )
+    val reservedRight = LensWidth.toPx()
+
+    segments.indices.forEach { index ->
+        val range = segmentRange(segments, index)
+        val top = range.start * height
+        val bottom = range.endInclusive * height - gap
+        if (bottom - top < minSegmentPx) return@forEach
+
+        val centerY = (top + bottom) / 2f
+        val layout = textMeasurer.measure(
+            text = segments[index].name,
+            style = textStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            constraints = androidx.compose.ui.unit.Constraints(
+                maxWidth = labelWidthPx.toInt().coerceAtLeast(1)
+            )
+        )
+        val plateWidth = layout.size.width + platePadH * 2
+        val plateHeight = layout.size.height + platePadV * 2
+        val plateLeft = size.width - reservedRight - plateWidth
+        val plateTop = centerY - plateHeight / 2f
+
+        // Подложка: едва заметная, острые углы, микро-отступы.
+        drawRect(
+            color = ArenaDesign.Background.copy(alpha = 0.58f),
+            topLeft = Offset(plateLeft, plateTop),
+            size = Size(plateWidth, plateHeight)
+        )
+        drawText(
+            textLayoutResult = layout,
+            topLeft = Offset(plateLeft + platePadH, plateTop + platePadV)
+        )
+    }
+}
+
+/**
+ * Кнопка «Наверх»: компактный квадрат 38.dp со стрелкой. Появляется,
+ * когда список ушёл дальше трёх элементов, и плавно возвращает в начало.
+ */
+@Composable
+fun ScrollToTopButton(
+    listState: LazyListState,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val visible = listState.firstVisibleItemIndex > 3
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + scaleIn(initialScale = 0.8f),
+        exit = fadeOut() + scaleOut(targetScale = 0.8f),
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(ArenaDesign.Surface)
+                .border(1.dp, ArenaDesign.Accent.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                .clickable { scope.launch { listState.animateScrollToItem(0) } },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "↑",
+                color = ArenaDesign.Accent,
+                fontSize = 16.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+        }
+    }
+}
+
+/** Выноска: крупно текущая категория, мелко mono — счётчик и следующая. */
 @Composable
 private fun ScrubberCallout(
     current: CategorySegment,
@@ -296,156 +616,6 @@ private fun ScrubberCallout(
             )
         }
     }
-}
-
-/**
- * Кнопка «Наверх»: компактный квадрат 38.dp со стрелкой. Появляется,
- * когда список ушёл дальше трёх элементов, и плавно возвращает в начало.
- */
-@Composable
-fun ScrollToTopButton(
-    listState: LazyListState,
-    modifier: Modifier = Modifier
-) {
-    val scope = rememberCoroutineScope()
-    val visible = listState.firstVisibleItemIndex > 3
-
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn() + scaleIn(initialScale = 0.8f),
-        exit = fadeOut() + scaleOut(targetScale = 0.8f),
-        modifier = modifier
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(ArenaDesign.Surface)
-                .border(1.dp, ArenaDesign.Accent.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                .clickable { scope.launch { listState.animateScrollToItem(0) } },
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "↑",
-                color = ArenaDesign.Accent,
-                fontSize = 16.sp,
-                fontFamily = ArenaDesign.Mono
-            )
-        }
-    }
-}
-
-/** Прокрутка к сектору: мгновенная, чтобы палец ощущался как ручка. */
-private suspend fun jumpToSegment(
-    listState: LazyListState,
-    segments: List<CategorySegment>,
-    sector: Int
-) {
-    val segment = segments.getOrNull(sector) ?: return
-    val target = segment.firstLazyIndex.coerceAtLeast(0)
-    if (listState.layoutInfo.totalItemsCount > target) {
-        listState.scrollToItem(target)
-    }
-}
-
-/**
- * Границы сегментов в долях 0f..1f: высота каждого пропорциональна
- * количеству товаров, последний всегда заканчивается на 1f.
- */
-private fun segmentBounds(
-    segments: List<CategorySegment>,
-    totalItems: Int
-): List<ClosedFloatingPointRange<Float>> {
-    val result = ArrayList<ClosedFloatingPointRange<Float>>(segments.size)
-    var cursor = 0f
-    segments.forEach { segment ->
-        val end = (cursor + segment.itemCount.toFloat() / totalItems).coerceAtMost(1f)
-        result.add(cursor..end)
-        cursor = end
-    }
-    if (result.isNotEmpty()) {
-        result[result.lastIndex] = result.last().start..1f
-    }
-    return result
-}
-
-/** Индекс сектора, в чьи границы попало значение доли 0f..1f. */
-private fun sectorForFraction(
-    fraction: Float,
-    bounds: List<ClosedFloatingPointRange<Float>>
-): Int {
-    if (bounds.isEmpty()) return -1
-    val clamped = fraction.coerceIn(0f, 0.9999f)
-    bounds.forEachIndexed { index, range ->
-        if (clamped >= range.start && clamped < range.endInclusive) return index
-    }
-    return bounds.lastIndex
-}
-
-/** Координата пальца переводится в долю высоты шкалы. */
-private fun yToFraction(y: Float, trackHeightPx: Int): Float {
-    if (trackHeightPx <= 0) return 0f
-    return (y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
-}
-
-/**
- * Центр окна видимости в долях шкалы — по первому видимому элементу,
- * чтобы линза не дёргалась на каждом пикселе прокрутки.
- */
-private fun visibleCenterFraction(
-    listState: LazyListState,
-    segments: List<CategorySegment>,
-    totalItems: Int
-): Float {
-    if (segments.isEmpty()) return 0f
-    val firstVisible = listState.firstVisibleItemIndex
-    var sector = 0
-    segments.forEachIndexed { index, segment ->
-        if (segment.firstLazyIndex <= firstVisible) sector = index
-    }
-    val before = segments.take(sector).sumOf { it.itemCount }.toFloat()
-    val share = segments[sector].itemCount.toFloat()
-    return ((before + share / 2f) / totalItems.toFloat()).coerceIn(0f, 1f)
-}
-
-/** Сегменты шкалы и рамка-линза текущего окна видимости. */
-private fun DrawScope.drawScrubberSegments(
-    bounds: List<ClosedFloatingPointRange<Float>>,
-    centerFraction: Float,
-    currentSector: Int
-) {
-    val trackWidth = SegmentWidth.toPx()
-    val gap = SegmentGap.toPx()
-    val corner = SegmentCorner.toPx()
-    val height = size.height
-
-    bounds.forEachIndexed { index, range ->
-        val top = range.start * height
-        val bottom = range.endInclusive * height - gap
-        if (bottom <= top) return@forEachIndexed
-        val color = if (index == currentSector) {
-            ArenaDesign.Accent
-        } else {
-            ArenaDesign.Accent.copy(alpha = 0.28f)
-        }
-        drawRoundRect(
-            color = color,
-            topLeft = Offset(0f, top),
-            size = Size(trackWidth, bottom - top),
-            cornerRadius = CornerRadius(corner, corner)
-        )
-    }
-
-    val lensHeight = (height * LENS_SHARE).coerceAtLeast(10.dp.toPx())
-    val lensTop = (centerFraction * height - lensHeight / 2f)
-        .coerceIn(0f, (height - lensHeight).coerceAtLeast(0f))
-    drawRoundRect(
-        color = ArenaDesign.Accent.copy(alpha = 0.85f),
-        topLeft = Offset(-1.5.dp.toPx(), lensTop),
-        size = Size(trackWidth + 3.dp.toPx(), lensHeight),
-        cornerRadius = CornerRadius(corner, corner),
-        style = Stroke(width = 1.dp.toPx())
-    )
 }
 
 /**
