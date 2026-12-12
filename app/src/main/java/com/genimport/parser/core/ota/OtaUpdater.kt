@@ -1,9 +1,13 @@
-package com.genimport.parser
+package com.genimport.parser.core.ota
 
 import android.content.Context
+import com.genimport.parser.BuildConfig
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.genimport.parser.core.log.EventLog
+import com.genimport.parser.core.log.LogKind
+import com.genimport.parser.core.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject

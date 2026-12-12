@@ -43,27 +43,68 @@ APK подписан постоянным ключом, поэтому новы�
 | Избранное | `★` держит важное отдельным блоком сверху. |
 | CSV | Экспорт каталога в `Downloads` — 18 колонок, открывается в Excel и Google Таблицах. |
 | Консоль событий | Живой лог: загрузка страниц, новинки, снижения цены, изменения групп. |
-| Живые фоны | Семь процедурных фонов на Canvas («Созвездия», «Стекло», «Поток», «Фрактальная сеть», «Жидкая гладь», «Квантовая решётка», «Феррофлюид»): калибровка «телефон в руке», наклон, встряска и касания; выбор в настройках с живыми превью. |
+| 26 живых фонов | Процедурная графика на Canvas: «Созвездия», «Поток» и «Квантовая решётка» плюс 23 концепта из дизайн-лаборатории — от «Сияния» и «Ртути» до «Реактивного слоя» и AGSL-шейдеров «Экспозиция»/«Фазовый сдвиг». Все реагируют на наклон, встряску и касание; выбор в настройках с живыми миниатюрами. |
+
+## Фоны
+
+Три базовых фона написаны нами и отточены на живом железе; остальные 23 — из
+дизайн-лаборатории, подключены в v2.0 для теста на реальном телефоне.
+
+| Пак | Фоны |
+|---|---|
+| Базовые | Созвездия · Поток · Квантовая решётка |
+| Пак 1 | Трасса сборки · Диффузия · Изолинии волн · Синтаксис · Фаза |
+| Пак 2 | Сияние · Гауссов поток · Туман · Сеть · Рябь поверхности · Модульное поле · Ртуть · Рельеф |
+| Пак 3 | Живой срез · Излом · Фильтр · Препарат · Пластинки · Осадок · Память давления · Реактивный слой |
+| Шейдеры | Экспозиция · Фазовый сдвиг (AGSL на Android 13+, CPU-фолбэк ниже) |
+
+Общие требования: 60 FPS, ноль аллокаций в кадре (все буферы предвыделены,
+`Path.reset()` в `draw()`), цвета только из `ArenaDesign` — ни одного
+захардкоженного, масштаб от `DEMO_BASE_WIDTH = 390f`.
 
 ## Технические детали
 
 - Kotlin + Jetpack Compose (Material 3), `minSdk 26`, `targetSdk 34`.
 - Парсер на Jsoup, хранение — JSON в приватном каталоге приложения (`filesDir`), атомарная запись.
-- Сборка — GitHub Actions: push в `main` → `assembleDebug` с постоянным ключом → артефакт
+- Сборка — GitHub Actions: push в `main` → `assembleRelease` с постоянным ключом → артефакт
   `GenImportParser-APK` → публикация в [Releases](https://github.com/BwanaTauni/GenImportParser/releases).
 - Экспорт CSV пишется через `MediaStore` (Android 10+) с откатом на каталог приложения для Android 8–9.
+- Сенсоры читаются только в `SensorDrift` и передаются движкам через шину `BackgroundMotion`:
+  15 кадров калибровки «телефон в руке», затем сглаженный наклон −1…+1.
 
 ## Структура репозитория
 
 ```
-.github/workflows/build.yml   сборка APK и публикация релиза
+.github/workflows/build.yml        сборка APK и публикация релиза
 app/src/main/java/com/genimport/parser/
-  MainActivity.kt             экран, дерево каталога, диалоги групп
-  ParserEngine.kt             загрузка и разбор каталога
-  Models.kt                   модель данных, хранилища, дерево групп
-  EventLog.kt                 консоль событий
-  ParticleBackground.kt       7 процедурных фонов и превью, дизайн-токены ArenaDesign
-CHANGELOG.md                  история версий
+  MainActivity.kt                  экран каталога: состояние, фильтрация, LazyColumn
+  GenImportApplication.kt          подключение магазина к ядру
+  core/                            универсальное ядро
+    SiteContracts.kt               интерфейсы магазина и классификатора
+    CatalogService.kt              точка сборки: source + classifier
+    model/CatalogModels.kt         Product, дерево групп, CatalogStorage
+    export/CsvExporter.kt          CSV и запись в Downloads
+    settings/AppSettings.kt        26 фонов, темы, скроллеры, OTA — на SharedPreferences
+    log/EventLog.kt                консоль событий
+    ota/OtaUpdater.kt              обновления через GitHub Releases
+  site/genimport/                  слой конкретного магазина
+    GenImportSource.kt             Jsoup-парсер b.genimport.org
+    GenImportDictionary.kt         словарь веществ и авто-классификатор
+  ui/
+    theme/ArenaTheme.kt            ArenaPalette, ArenaDesign, метрики
+    backgrounds/                   движки фонов (26)
+      BackgroundHost.kt            шина движения, сенсоры, диспетчер
+      EnginesClassic.kt            Созвездия, Поток
+      EnginesAdvanced.kt           Квантовая решётка + все миниатюры
+      EnginesLabPack1.kt           5 движков лаборатории
+      EnginesLabPack2.kt           8 движков лаборатории
+      EnginesLabPack3.kt           8 CPU-движков на общей симуляции
+      EnginesShader.kt             AGSL: Экспозиция, Фазовый сдвиг
+    components/                    карточки каталога и скроллер-карта
+    dialogs/AppDialogs.kt          настройки, группы, OTA
+ARCHITECTURE.md                    карта проекта и схема потоков
+BACKGROUND_LAB_PROMPT.md           задание для дизайн-лаборатории фонов
+CHANGELOG.md                       история версий
 ```
 
 Вопросы и ошибки — в разделе [Issues](https://github.com/BwanaTauni/GenImportParser/issues).

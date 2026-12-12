@@ -1,4 +1,4 @@
-package com.genimport.parser
+package com.genimport.parser.ui.components
 
 import android.graphics.Color as AndroidColor
 import android.media.AudioAttributes
@@ -67,6 +67,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.genimport.parser.core.log.EventLog
+import com.genimport.parser.core.settings.AppSettings
+import com.genimport.parser.core.settings.ScrubberStyle
+import com.genimport.parser.core.settings.ScrubberVisibility
+import com.genimport.parser.ui.theme.ArenaDesign
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Random
@@ -132,8 +137,6 @@ private val FanSpread = 26.dp
 
 /** Геометрия стеклянных панелей (варианты В, Г, Ж). */
 private val CapsuleWidth = 62.dp
-private val IndexPanelWidth = 76.dp
-private val RowHeight = 22.dp
 
 /** Высота горизонтального трека (вариант Е). */
 private val TrackStripHeight = 30.dp

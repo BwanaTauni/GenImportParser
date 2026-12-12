@@ -1,7 +1,6 @@
-package com.genimport.parser
+package com.genimport.parser.core.log
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,7 +29,6 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
@@ -117,16 +115,38 @@ object EventLog {
     val size: Int get() = entries.size
 }
 
+/** Палитра консоли: ядро не знает о дизайн-системе, цвета приходят из UI. */
+data class ConsoleColors(
+    val muted: Color,
+    val success: Color,
+    val accent: Color,
+    val gold: Color,
+    val danger: Color,
+    val textPrimary: Color,
+    val mono: FontFamily
+)
+
+/** Палитра по умолчанию (нейтральная), если UI не передал свою. */
+private val defaultConsoleColors = ConsoleColors(
+    muted = Color(0xFF8A8A93),
+    success = Color(0xFF10B981),
+    accent = Color(0xFF4C8DFF),
+    gold = Color(0xFFD9A441),
+    danger = Color(0xFFEF4444),
+    textPrimary = Color(0xFFEDEDF2),
+    mono = FontFamily.Monospace
+)
+
 /** Цвет префикса по типу события. */
-private fun LogKind.color(): Color = when (this) {
-    LogKind.INFO -> ArenaDesign.TextMuted
-    LogKind.ARCHIVE -> ArenaDesign.Success
-    LogKind.RESTORE -> ArenaDesign.Accent
-    LogKind.FAVORITE -> ArenaDesign.Gold
-    LogKind.NEW_ITEM -> ArenaDesign.Success
-    LogKind.PRICE_DROP -> ArenaDesign.Danger
-    LogKind.MOVE -> ArenaDesign.Accent
-    LogKind.EXPORT -> ArenaDesign.Gold
+private fun LogKind.color(colors: ConsoleColors): Color = when (this) {
+    LogKind.INFO -> colors.muted
+    LogKind.ARCHIVE -> colors.success
+    LogKind.RESTORE -> colors.accent
+    LogKind.FAVORITE -> colors.gold
+    LogKind.NEW_ITEM -> colors.success
+    LogKind.PRICE_DROP -> colors.danger
+    LogKind.MOVE -> colors.accent
+    LogKind.EXPORT -> colors.gold
 }
 
 /**
@@ -143,7 +163,10 @@ private val consoleTextStyle = TextStyle(
  * развёрнуто — 202.dp с прокруткой и автоскроллом к свежему.
  */
 @Composable
-fun EventConsole(modifier: Modifier = Modifier) {
+fun EventConsole(
+    modifier: Modifier = Modifier,
+    colors: ConsoleColors = defaultConsoleColors
+) {
     // Состояние живёт в EventLog: по нему скроллер-карта отодвигает свой
     // невидимый триггер от кнопки `▴` развёрнутой консоли.
     val expanded = EventLog.isConsoleExpanded
@@ -193,7 +216,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     verticalArrangement = Arrangement.Bottom
                 ) {
                     items(entries, key = { it.id }) { entry ->
-                        LogLine(entry = entry, alpha = 1f, expanded = true)
+                        LogLine(entry = entry, alpha = 1f, expanded = true, colors = colors)
                     }
                 }
             } else {
@@ -206,7 +229,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     val alphas = listOf(0.45f, 0.75f, 1.0f)
                     visible.forEachIndexed { index, entry ->
                         val alpha = if (visible.size == 3) alphas[index] else alphas[alphas.lastIndex - (visible.size - 1 - index)]
-                        LogLine(entry = entry, alpha = alpha)
+                        LogLine(entry = entry, alpha = alpha, colors = colors)
                     }
                 }
             }
@@ -215,9 +238,9 @@ fun EventConsole(modifier: Modifier = Modifier) {
             if (liveStatus != null) {
                 Text(
                     text = liveStatus,
-                    color = ArenaDesign.TextMuted,
+                    color = colors.muted,
                     fontSize = 9.5.sp,
-                    fontFamily = ArenaDesign.Mono,
+                    fontFamily = colors.mono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = consoleTextStyle,
@@ -240,9 +263,9 @@ fun EventConsole(modifier: Modifier = Modifier) {
             ) {
                 Text(
                     text = if (expanded) "▴" else "▾",
-                    color = ArenaDesign.TextMuted,
+                    color = colors.muted,
                     fontSize = 11.sp,
-                    fontFamily = ArenaDesign.Mono
+                    fontFamily = colors.mono
                 )
             }
         }
@@ -255,7 +278,12 @@ fun EventConsole(modifier: Modifier = Modifier) {
  * высота растёт по содержимому, а subject/detail переносятся без троеточий.
  */
 @Composable
-private fun LogLine(entry: LogEntry, alpha: Float, expanded: Boolean = false) {
+private fun LogLine(
+    entry: LogEntry,
+    alpha: Float,
+    expanded: Boolean = false,
+    colors: ConsoleColors = defaultConsoleColors
+, colors = colors) {
     Row(
         modifier = if (expanded) {
             Modifier
@@ -270,23 +298,23 @@ private fun LogLine(entry: LogEntry, alpha: Float, expanded: Boolean = false) {
     ) {
         Text(
             text = entry.timestamp,
-            color = ArenaDesign.TextMuted.copy(alpha = 0.65f * alpha),
+            color = colors.muted.copy(alpha = 0.65f * alpha),
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono,
+            fontFamily = colors.mono,
             maxLines = 1,
             style = consoleTextStyle
         )
         Text(
             text = " ",
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono,
+            fontFamily = colors.mono,
             style = consoleTextStyle
         )
         Text(
             text = entry.prefix,
-            color = entry.kind.color().copy(alpha = alpha),
+            color = entry.kind.color(colors).copy(alpha = alpha),
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono,
+            fontFamily = colors.mono,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             style = consoleTextStyle
@@ -294,14 +322,14 @@ private fun LogLine(entry: LogEntry, alpha: Float, expanded: Boolean = false) {
         Text(
             text = " ",
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono,
+            fontFamily = colors.mono,
             style = consoleTextStyle
         )
         Text(
             text = entry.subject,
-            color = ArenaDesign.TextPrimary.copy(alpha = alpha),
+            color = colors.textPrimary.copy(alpha = alpha),
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono,
+            fontFamily = colors.mono,
             fontWeight = FontWeight.Medium,
             style = consoleTextStyle,
             maxLines = if (expanded) Int.MAX_VALUE else 1,
@@ -313,14 +341,14 @@ private fun LogLine(entry: LogEntry, alpha: Float, expanded: Boolean = false) {
             Text(
                 text = " ",
                 fontSize = 10.sp,
-                fontFamily = ArenaDesign.Mono,
+                fontFamily = colors.mono,
                 style = consoleTextStyle
             )
             Text(
                 text = entry.detail,
-                color = ArenaDesign.TextMuted.copy(alpha = alpha),
+                color = colors.muted.copy(alpha = alpha),
                 fontSize = 10.sp,
-                fontFamily = ArenaDesign.Mono,
+                fontFamily = colors.mono,
                 style = consoleTextStyle,
                 maxLines = if (expanded) Int.MAX_VALUE else 1,
                 overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,

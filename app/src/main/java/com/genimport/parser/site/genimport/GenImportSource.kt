@@ -1,4 +1,4 @@
-package com.genimport.parser
+package com.genimport.parser.site.genimport
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +12,16 @@ import org.jsoup.select.Elements
 import java.net.URL
 import java.util.Locale
 import kotlin.math.roundToInt
+import com.genimport.parser.core.CatalogService
+import com.genimport.parser.core.SiteSourceAdapter
+import com.genimport.parser.core.model.CatalogConfig
+import com.genimport.parser.core.model.CategoryLink
+import com.genimport.parser.core.model.CatalogStorage
+import com.genimport.parser.core.model.ParseProgress
+import com.genimport.parser.core.model.Product
+import com.genimport.parser.core.model.productIdFromUrl
+import com.genimport.parser.core.log.EventLog
+import com.genimport.parser.core.log.LogKind
 
 /**
  * Движок парсера каталога b.genimport.org (OpenCart 3 + тема UniShop2).
@@ -27,7 +37,11 @@ import kotlin.math.roundToInt
  *
  * Результат всегда отсортирован по убыванию discountPercent.
  */
-object ParserEngine {
+object ParserEngine : SiteSourceAdapter {
+
+    override val siteName: String = "GenImport"
+    override val baseUrl: String = CatalogConfig.BASE_URL
+
 
     private const val CATEGORY_ANCHOR_SELECTOR =
         "#menu a[href], nav a[href], .menu a[href], .navbar a[href], " +
@@ -350,7 +364,7 @@ object ParserEngine {
     }
 
     /**
-     * Прогоняет свежие карточки через AutoCategorizer и переносит на них
+     * Прогоняет свежие карточки через классификатор магазина и переносит на них
      * пользовательские поля из базы. Ручной customGroup имеет приоритет над
      * автоматической группой; isFavorite и isArchived не изменяются.
      * firstSeenAt и isNew окончательно решает CatalogStorage.merge.
@@ -359,13 +373,13 @@ object ParserEngine {
         val previousByUrl = existing.associateBy { it.url }
         return incoming.map { fresh ->
             val previous = previousByUrl[fresh.url]
-                ?: return@map AutoCategorizer.applyTo(fresh)
+                ?: return@map CatalogService.classifier.applyTo(fresh)
             val withManualGroup = fresh.copy(customGroup = previous.customGroup)
-            AutoCategorizer.applyTo(withManualGroup).copy(
+            CatalogService.classifier.applyTo(withManualGroup).copy(
                 isFavorite = previous.isFavorite,
                 isArchived = previous.isArchived,
                 customGroup = previous.customGroup,
-                aliasesAndSummary = AutoCategorizer.applyTo(withManualGroup)
+                aliasesAndSummary = CatalogService.classifier.applyTo(withManualGroup)
                     .aliasesAndSummary
                     .ifBlank { previous.aliasesAndSummary }
             )
@@ -450,7 +464,7 @@ object ParserEngine {
         val priceData = extractPriceData(card)
         if (priceData.current <= 0.0) return null
 
-        val categorized = AutoCategorizer.applyTo(
+        val categorized = CatalogService.classifier.applyTo(
             Product(
                 id = productIdFromUrl(url),
                 title = title,
