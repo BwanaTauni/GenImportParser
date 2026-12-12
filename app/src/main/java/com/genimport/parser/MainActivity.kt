@@ -36,11 +36,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -50,6 +52,8 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -205,6 +209,10 @@ private fun discountRange(products: List<Product>): String {
         else -> "-${values.first()}%..-${values.last()}%"
     }
 }
+
+/** Сколько Lazy-элементов занимает один технический уровень (3-й уровень). */
+private fun technicalRowCount(products: List<Product>): Int =
+    products.groupBy { it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER } }.size
 
 /** Время первого обнаружения товара во вкладке «Новые». */
 private fun formatSeenAt(timestamp: Long): String {
@@ -400,8 +408,14 @@ private fun FullTextPlate(
 }
 
 class MainActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Настройки читаются до первого кадра: от них зависят OTA и скраббер.
+        AppSettings.init(applicationContext)
+        // Отсрочка OTA — состояние одного запуска: при повороте экрана
+        // диалог не должен всплывать заново, пока сутки не истекли.
+        savedInstanceState?.getLong(KEY_OTA_SNOOZE, 0L)?.let { AppSettings.restoreOtaSnooze(it) }
         setContent {
             MaterialTheme(
                 colorScheme = ArenaDarkColors.copy(
@@ -432,6 +446,16 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /** Сохраняет отсрочку OTA, чтобы диалог не всплывал после поворота экрана. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_OTA_SNOOZE, AppSettings.otaSnoozeUntil)
+    }
+
+    private companion object {
+        const val KEY_OTA_SNOOZE = "ota_snooze_until_state"
+    }
 }
 
 @Composable
@@ -453,6 +477,11 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     var showGroupManager by remember { mutableStateOf(false) }
     var groupTree by remember { mutableStateOf(CustomGroupTree.Snapshot()) }
     var expandedSubCategories by remember { mutableStateOf(emptySet<String>()) }
+    var showSettings by remember { mutableStateOf(false) }
+    var otaInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var otaProgress by remember { mutableStateOf(0f) }
+    var otaInstalling by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { CatalogStorage.load(context) }
@@ -563,6 +592,16 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         scope.launch {
             isRefreshing = true
             EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Обновление каталога…")
+
+            // OTA-проверка идёт параллельно парсингу и не тормозит каталог.
+            if (AppSettings.shouldCheckOta()) {
+                scope.launch {
+                    val info = OtaUpdater.checkForUpdate(context)
+                    if (info != null && otaInfo == null) {
+                        otaInfo = info
+                    }
+                }
+            }
             // Пустая база: первый прогон наполняет каталог целиком,
             // поэтому сотни строк «новинок» здесь не нужны — только сводка.
             val wasEmpty = products.isEmpty()
@@ -692,6 +731,60 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     val visibleGroupNames = groupOrder.filter {
         grouped[it].orEmpty().isNotEmpty() || treeGroupNames.any { name -> name == it }
     }
+
+    /**
+     * Lazy-индексы верхних групп для скраббера. Порядок элементов обязан
+     * совпадать с LazyColumn ниже: 6 служебных строк (шапка, кнопки,
+     * консоль, поиск, чипы, сортировка), строка «пусто», блок избранного,
+     * затем на каждую группу — отбивка (кроме первой), заголовок и её тело.
+     */
+    val scrubberSegments: List<CategorySegment> = run {
+        val segments = ArrayList<CategorySegment>()
+        var lazyIndex = 6
+        if (visible.isEmpty() && favorites.isEmpty()) lazyIndex += 1
+        if (favorites.isNotEmpty()) lazyIndex += 1 + favorites.size
+        var firstGroup = true
+        visibleGroupNames.forEach { group ->
+            val groupProducts = grouped[group].orEmpty()
+            val isEmptyCustom = groupProducts.isEmpty() &&
+                treeGroupNames.any { name -> name == group }
+            if (groupProducts.isEmpty() && !isEmptyCustom) return@forEach
+
+            if (!firstGroup) lazyIndex += 1
+            firstGroup = false
+
+            segments.add(
+                CategorySegment(
+                    name = group,
+                    itemCount = groupProducts.size,
+                    firstLazyIndex = lazyIndex
+                )
+            )
+            lazyIndex += 1
+
+            if (group in collapsedGroups) return@forEach
+
+            val bySub = groupProducts.groupBy { product ->
+                product.customSubCategory?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            bySub.filterKeys { it != null }.forEach { (subCategory, subProducts) ->
+                lazyIndex += 1
+                val childKey = "$group|${subCategory.orEmpty()}"
+                if (childKey in expandedSubCategories) {
+                    lazyIndex += technicalRowCount(subProducts)
+                }
+            }
+            val ungraded = bySub[null].orEmpty()
+            if (ungraded.isNotEmpty()) {
+                lazyIndex += technicalRowCount(ungraded)
+            }
+            if (groupProducts.isEmpty()) {
+                lazyIndex += 1
+            }
+        }
+        segments
+    }
+
     val allSubKeys = grouped.flatMap { (group, list) ->
         list.groupBy { it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER } }
             .filter { it.value.size > 1 }
@@ -715,6 +808,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         }
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -738,7 +832,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                         maxLines = 1
                     )
                     Spacer(Modifier.weight(1f))
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         text = "Всего: ${products.size} · Скидки: $discountCount · Новые: $newCount",
                         color = ArenaDesign.TextMuted,
@@ -747,6 +841,22 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Spacer(Modifier.width(6.dp))
+                    // Шестерёнка: версия и переключатели OTA, вибро, звука.
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(ArenaDesign.Shape)
+                            .clickable { showSettings = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "⚙",
+                            color = ArenaDesign.Accent,
+                            fontSize = 15.sp,
+                            fontFamily = ArenaDesign.Mono
+                        )
+                    }
                 }
             }
 
@@ -1199,7 +1309,301 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 )
             }
         )
+
+        // Карта категорий: появляется при прокрутке, ведёт по группам.
+        CategoryScrubber(
+            listState = listState,
+            segments = scrubberSegments,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 4.dp)
+        )
+
+        // Возврат в начало длинного каталога.
+        ScrollToTopButton(
+            listState = listState,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 14.dp, bottom = 18.dp)
+        )
+
+        // Настройки: версия сборки, OTA, виброотклик и звук скраббера.
+        SettingsDialog(
+            visible = showSettings,
+            onDismiss = { showSettings = false },
+            onCheckNow = {
+                scope.launch {
+                    val info = OtaUpdater.checkForUpdate(context)
+                    if (info != null) {
+                        showSettings = false
+                        otaInfo = info
+                    } else {
+                        EventLog.log(LogKind.INFO, "[OTA]", "Обновлений нет", "установлена свежая сборка")
+                    }
+                }
+            }
+        )
+
+        // Диалог OTA: три исхода — обновить, отложить на сутки, отключить.
+        val pendingOta = otaInfo
+        if (pendingOta != null) {
+            OtaUpdateDialog(
+                info = pendingOta,
+                progress = otaProgress,
+                installing = otaInstalling,
+                onUpdate = {
+                    if (!otaInstalling) {
+                        otaInstalling = true
+                        otaProgress = 0f
+                        scope.launch {
+                            val ok = OtaUpdater.downloadAndInstall(context, pendingOta.downloadUrl) {
+                                otaProgress = it
+                            }
+                            if (!ok) {
+                                otaProgress = 0f
+                                otaInstalling = false
+                            }
+                        }
+                    }
+                },
+                onSnooze = {
+                    AppSettings.snoozeOtaForDay()
+                    otaInfo = null
+                    otaProgress = 0f
+                    otaInstalling = false
+                },
+                onDisable = {
+                    AppSettings.disableOtaForever()
+                    otaInfo = null
+                    otaProgress = 0f
+                    otaInstalling = false
+                },
+                onDismiss = {
+                    otaInfo = null
+                    otaProgress = 0f
+                    otaInstalling = false
+                }
+            )
+        }
     }
+}
+
+/**
+ * Плоский диалог настроек: версия сборки и три переключателя.
+ * Каждый Switch сразу пишет в AppSettings, кнопка «Проверить сейчас»
+ * запускает OTA-проверку вручную, не дожидаясь нажатия «Обновить».
+ */
+@Composable
+private fun SettingsDialog(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    onCheckNow: () -> Unit
+) {
+    if (!visible) return
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaDesign.Surface,
+        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
+        title = {
+            Text(
+                text = "Настройки",
+                color = ArenaDesign.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Версия: имя сборки и номер прогона CI.
+                Text(
+                    text = "Версия ${BuildConfig.VERSION_NAME} · сборка #${BuildConfig.VERSION_CODE}",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+                Spacer(Modifier.height(10.dp))
+
+                SettingsToggleRow(
+                    title = "Проверять обновления APK",
+                    subtitle = "при нажатии «Обновить»",
+                    checked = AppSettings.otaEnabled,
+                    onCheckedChange = { AppSettings.enableOta(it) }
+                )
+                TextButton(onClick = onCheckNow) {
+                    Text(
+                        text = "Проверить сейчас",
+                        color = ArenaDesign.Accent,
+                        fontSize = 11.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                }
+
+                SettingsToggleRow(
+                    title = "Виброотклик скроллера",
+                    subtitle = "лёгкий импульс на смене категории",
+                    checked = AppSettings.hapticEnabled,
+                    onCheckedChange = { AppSettings.enableHaptic(it) }
+                )
+
+                SettingsToggleRow(
+                    title = "Звук щелчков скроллера",
+                    subtitle = "тихий механический клац",
+                    checked = AppSettings.soundEnabled,
+                    onCheckedChange = { AppSettings.enableSound(it) }
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Закрыть",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 12.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
+        }
+    )
+}
+
+/** Строка переключателя: название, подсказка и Switch акцентного цвета. */
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = ArenaDesign.TextPrimary,
+                fontSize = 12.sp,
+                maxLines = 2
+            )
+            Text(
+                text = subtitle,
+                color = ArenaDesign.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 2
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = ArenaDesign.Background,
+                checkedTrackColor = ArenaDesign.Accent,
+                uncheckedThumbColor = ArenaDesign.TextMuted,
+                uncheckedTrackColor = ArenaDesign.Border,
+                uncheckedBorderColor = ArenaDesign.Border
+            )
+        )
+    }
+}
+
+/**
+ * Диалог доступного обновления: номер сборки, заметки релиза без маркера
+ * BUILD_CODE и три исхода. Во время скачивания «Обновить» превращается
+ * в прогресс-бар 0f..1f, повторный тап заблокирован.
+ */
+@Composable
+private fun OtaUpdateDialog(
+    info: UpdateInfo,
+    progress: Float,
+    installing: Boolean,
+    onUpdate: () -> Unit,
+    onSnooze: () -> Unit,
+    onDisable: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaDesign.Surface,
+        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
+        title = {
+            Text(
+                text = "Доступно обновление (сборка #${info.buildCode})",
+                color = ArenaDesign.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val notes = info.releaseNotes
+                    .lineSequence()
+                    .filterNot { it.startsWith("BUILD_CODE:") }
+                    .joinToString("\n")
+                    .trim()
+                Text(
+                    text = notes.ifBlank { "Прямая загрузка APK для Android 8.0+." },
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (installing) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Загрузка ${(progress * 100).toInt()}%",
+                        color = ArenaDesign.Accent,
+                        fontSize = 10.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = progress,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp),
+                        color = ArenaDesign.Accent,
+                        trackColor = ArenaDesign.Border
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onUpdate, enabled = !installing) {
+                Text(
+                    text = if (installing) "Загрузка…" else "Обновить",
+                    color = ArenaDesign.Accent,
+                    fontSize = 12.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
+        },
+        dismissButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                TextButton(onClick = onSnooze) {
+                    Text(
+                        text = "Отложить на 24 часа",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                }
+                TextButton(onClick = onDisable) {
+                    Text(
+                        text = "Без обновлений",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                }
+            }
+        }
+    )
 }
 
 /**

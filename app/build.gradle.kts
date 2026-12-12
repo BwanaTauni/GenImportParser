@@ -11,8 +11,11 @@ android {
         applicationId = "com.genimport.parser"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        // Номер сборки приходит из GitHub Actions: каждый прогон даёт
+        // уникальный versionCode, поэтому OTA-апдейтер может сравнить
+        // BuildConfig.VERSION_CODE с маркером BUILD_CODE в релизе.
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
+        versionName = "1.2.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     /**
@@ -50,6 +53,8 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig нужен OTA-апдейтеру: BuildConfig.VERSION_CODE.
+        buildConfig = true
     }
 
     composeOptions {

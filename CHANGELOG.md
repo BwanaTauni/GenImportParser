@@ -1,5 +1,38 @@
 # Changelog — GenImport Parser
 
+## v1.2 — 2026-12-11
+
+Крупное функциональное обновление: встроенный OTA-апдейтер, тактильный скраббер категорий и меню настроек. Изменены шесть файлов приложения (`AppSettings.kt` — новый, `OtaUpdater.kt` — новый, `CategoryScrubber.kt` — новый, `MainActivity.kt`, `app/build.gradle.kts`, `AndroidManifest.xml`, `file_paths.xml`, `.github/workflows/build.yml`); остальные не тронуты.
+
+### Волна 1 — инфраструктура
+
+- **Автоматическое версионирование.** `versionCode` = `GITHUB_RUN_NUMBER` (локально `1`), `versionName` = `1.2.<run>`. Включён `buildConfig = true`: OTA читает `BuildConfig.VERSION_CODE`. В `body` релиза первой строкой пишется маркер `BUILD_CODE:${{ github.run_number }}` — по нему приложение сравнивает сборки.
+- **Разрешение и FileProvider.** Добавлены `REQUEST_INSTALL_PACKAGES`, провайдер `androidx.core.content.FileProvider` с `authorities=\"${'$'}{applicationId}.fileprovider\"` и `res/xml/file_paths.xml` с `cache-path name=\"updates\" path=\"updates/\"`.
+- **`AppSettings.kt`** (новый): реактивный объект на `SharedPreferences(\"genimport_prefs\")` с четырьмя `mutableStateOf`-полями — `otaEnabled` (по умолчанию `true`), `otaSnoozeUntil` (`0L`), `hapticEnabled` и `soundEnabled` (по умолчанию `false`). Методы: `init`, `enableOta`, `disableOtaForever`, `snoozeOtaForDay`/`snooze24h`, `clearOtaSnooze`, `restoreOtaSnooze`, `enableHaptic`, `enableSound`, `shouldCheckOta`. Сеттеры названы `enable…`, потому что `var otaEnabled ... private set` уже генерирует JVM-метод `setOtaEnabled` — имена конфликтовали (`platform declaration clash`).
+
+### Волна 2 — OTA и скраббер
+
+- **`OtaUpdater.kt`** (новый): запрос `api.github.com/repos/BwanaTauni/GenImportParser/releases/latest` с таймаутом 8 с и `User-Agent`; разбор `BUILD_CODE:(\d+)` из `body` и поиск ассета `GenImportParser.apk` (фолбэк — любой `.apk`); возврат `UpdateInfo` только при `remoteBuildCode > BuildConfig.VERSION_CODE`, включённом OTA и истёкшей отсрочке. Скачивание в `cacheDir/updates` с прогрессом `0f..1f`, установка через `FileProvider.getUriForFile` + `Intent.ACTION_VIEW` с `application/vnd.android.package-archive` и флагами `GRANT_READ_URI_PERMISSION or ACTIVITY_NEW_TASK`. Ошибки сети и установщика перехвачены и пишутся в `EventLog` под префиксом `[OTA]`.
+- **`CategoryScrubber.kt`** (новый): карта категорий справа. Появляется при прокрутке (`isScrollInProgress` или перетаскивание самой шкалы) через `fadeIn + slideInHorizontally` и исчезает через 1200 мс после остановки. Сегменты `CategorySegment(name, itemCount, firstLazyIndex)` высотой, пропорциональной количеству товаров, ширина 6.dp, зазор 2.dp, радиус 2.dp. Линза видимости (`Accent`) едет через `animateFloatAsState(spring(dampingRatio = 0.72f, stiffness = 420f))`. Перетаскивание пальцем мгновенно прокручивает список (`scrollToItem`). Выноска `ArenaDesign.Surface` с рамкой `Accent`: текущая категория крупно, `Далее: …` мелким mono. На смене сектора — `HapticFeedbackType.TextHandleMove` и/или синтезированный 10-мс щелчок в `AudioTrack.MODE_STATIC` (без аудиофайлов, трек освобождается в `onDispose`). Кнопка `ScrollToTopButton`: 38.dp, `Surface` + `Accent.copy(alpha = 0.5f)`, стрелка `↑`, появляется при `firstVisibleItemIndex > 3`, прокручивает `animateScrollToItem(0)`.
+
+### Волна 3 — экран и релиз
+
+- **`MainActivity.kt`:**
+  - `AppSettings.init(applicationContext)` в `onCreate`; отсрочка OTA сохраняется в `onSaveInstanceState` и восстанавливается при повороте.
+  - Шестерёнка `⚙` 28.dp в правом углу шапки после статистики.
+  - **`SettingsDialog`**: версия `BuildConfig.VERSION_NAME` и `сборка #VERSION_CODE`, три `Switch` (OTA, виброотклик, звук) и кнопка «Проверить сейчас» с ручным запуском `OtaUpdater.checkForUpdate`.
+  - **`OtaUpdateDialog`**: заголовок «Доступно обновление (сборка #N)», заметки релиза без маркера `BUILD_CODE`, кнопки «Обновить» (прогресс-бар `0f..1f`, повторный тап заблокирован), «Отложить на 24 часа» (`snooze24h`), «Без обновлений» (`disableOtaForever`).
+  - OTA-проверка запускается параллельно парсингу в `refreshCatalog()` и не задерживает каталог.
+  - `rememberLazyListState()` передан в `LazyColumn(state = listState)`; поверх списка — `CategoryScrubber` (`CenterEnd`) и `ScrollToTopButton` (`BottomEnd`, `padding(end = 14.dp, bottom = 18.dp)`).
+  - Точные `firstLazyIndex` считаются по фактическому порядку LazyColumn: 6 служебных строк, строка «пусто», блок избранного, затем на каждую группу отбивка (кроме первой), заголовок и тело (подкатегории + технические строки, `technicalRowCount` считает группы 3-го уровня).
+
+### Проверки
+
+- Kotlin-компиляция всех 8 `.kt` одним вызовом (kotlinc 1.9.24, полный Compose/Android classpath, стаб `BuildConfig`): **0 ошибок**.
+- `// ...` в изменённых файлах: 0.
+- `MainActivity.kt` — 2872 строки.
+- Релиз: 21 файл (прибавились `README.md`, `AppSettings.kt`, `OtaUpdater.kt`, `CategoryScrubber.kt`, `file_paths.xml`), zip проходит `testzip`.
+
 ## v1.1 — 2026-12-11
 
 Релиз для публикации и раздачи. Изменён ровно один существующий файл — `.github/workflows/build.yml`; добавлен `README.md`. Все `.kt`, `.kts`, `.xml` и ключ подписи не тронуты.

@@ -1,0 +1,135 @@
+package com.genimport.parser
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/**
+ * Настройки приложения: реактивный объект поверх SharedPreferences.
+ *
+ * Каждое поле — `mutableStateOf`, поэтому Compose перерисовывает экран
+ * сразу после записи, а на диск значение попадает тем же вызовом сеттера.
+ * Инициализация — [init] в `onCreate` MainActivity, до первого чтения.
+ *
+ * Ключи:
+ *  - `otaEnabled`     — автопроверка обновлений при нажатии «Обновить»
+ *                       (снимается пунктом «Без обновлений» в диалоге OTA);
+ *  - `otaSnoozeUntil` — момент, до которого OTA молчит («Отложить на 24 часа»);
+ *  - `hapticEnabled`  — виброотклик скроллера категорий;
+ *  - `soundEnabled`   — тихий механический щелчок скроллера.
+ */
+object AppSettings {
+
+    /** Имя файла настроек в приватном каталоге приложения. */
+    const val PREFS_NAME = "genimport_prefs"
+
+    /** Сутки в миллисекундах: столько длится отсрочка OTA-диалога. */
+    const val SNOOZE_MILLIS = 86_400_000L
+
+    private const val KEY_OTA_ENABLED = "ota_enabled"
+    private const val KEY_OTA_SNOOZE_UNTIL = "ota_snooze_until"
+    private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+    private const val KEY_SOUND_ENABLED = "sound_enabled"
+
+    private var prefs: SharedPreferences? = null
+
+    /** Проверять обновления при запуске парсинга. По умолчанию включено. */
+    var otaEnabled by mutableStateOf(true)
+        private set
+
+    /** До этого времени OTA-диалог не показывается (0 — показа не было). */
+    var otaSnoozeUntil by mutableStateOf(0L)
+        internal set
+
+    /** Виброотклик секторизованного скроллера. По умолчанию выключен. */
+    var hapticEnabled by mutableStateOf(false)
+        private set
+
+    /** Щелчки секторизованного скроллера. По умолчанию выключены. */
+    var soundEnabled by mutableStateOf(false)
+        private set
+
+    /**
+     * Читает сохранённые значения. Вызывается один раз при старте экрана;
+     * повторный вызов безопасен — настройки просто перечитываются.
+     */
+    fun init(context: Context) {
+        val store = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = store
+        otaEnabled = store.getBoolean(KEY_OTA_ENABLED, true)
+        otaSnoozeUntil = store.getLong(KEY_OTA_SNOOZE_UNTIL, 0L)
+        hapticEnabled = store.getBoolean(KEY_HAPTIC_ENABLED, false)
+        soundEnabled = store.getBoolean(KEY_SOUND_ENABLED, false)
+    }
+
+    /**
+     * Автопроверка обновлений: вкл/выкл (шестерёнка и «Без обновлений»).
+     * Сеттеры названы `enable…`, а не `set…`: свойство `var otaEnabled`
+     * уже генерирует JVM-метод `setOtaEnabled` и имя бы конфликтовало.
+     */
+    fun enableOta(enabled: Boolean) {
+        otaEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_OTA_ENABLED, enabled)?.apply()
+    }
+
+    /**
+     * Пункт «Без обновлений» в диалоге OTA: проверка выключается совсем,
+     * а текущая отсрочка снимается, чтобы после повторного включения через
+     * шестерёнку диалог показался сразу, а не через остаток суток.
+     */
+    fun disableOtaForever() {
+        otaEnabled = false
+        otaSnoozeUntil = 0L
+        prefs?.edit()
+            ?.putBoolean(KEY_OTA_ENABLED, false)
+            ?.putLong(KEY_OTA_SNOOZE_UNTIL, 0L)
+            ?.apply()
+    }
+
+    /** Отложить OTA-диалог на 24 часа от текущего момента. */
+    fun snoozeOtaForDay() {
+        val until = System.currentTimeMillis() + SNOOZE_MILLIS
+        otaSnoozeUntil = until
+        prefs?.edit()?.putLong(KEY_OTA_SNOOZE_UNTIL, until)?.apply()
+    }
+
+    /** Пункт «Отложить на 24 часа»: то же, что [snoozeOtaForDay]. */
+    fun snooze24h() = snoozeOtaForDay()
+
+    /** Досрочно снять отсрочку: диалог снова покажется при следующей проверке. */
+    fun clearOtaSnooze() {
+        otaSnoozeUntil = 0L
+        prefs?.edit()?.putLong(KEY_OTA_SNOOZE_UNTIL, 0L)?.apply()
+    }
+
+    /** Виброотклик скроллера категорий. */
+    fun enableHaptic(enabled: Boolean) {
+        hapticEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_HAPTIC_ENABLED, enabled)?.apply()
+    }
+
+    /** Звук щелчков скроллера категорий. */
+    fun enableSound(enabled: Boolean) {
+        soundEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_SOUND_ENABLED, enabled)?.apply()
+    }
+
+    /**
+     * Восстанавливает момент отсрочки из `savedInstanceState`: при повороте
+     * экрана диалог не должен всплывать заново, пока идёт «пропущенные» сутки.
+     * В обычном хранилище не пишется — это состояние одного запуска.
+     */
+    fun restoreOtaSnooze(until: Long) {
+        otaSnoozeUntil = until
+    }
+
+    /**
+     * Пора ли показывать OTA-диалог: проверка включена и отсрочка истекла.
+     * Используется экраном перед обращением к GitHub Releases.
+     */
+    fun shouldCheckOta(): Boolean =
+        otaEnabled && System.currentTimeMillis() >= otaSnoozeUntil
+}

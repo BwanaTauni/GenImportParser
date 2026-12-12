@@ -65,6 +65,7 @@ jobs:
           tag_name: latest
           name: GenImport Parser (Актуальная версия)
           body: |
+            BUILD_CODE:${{ github.run_number }}
             Прямая загрузка APK для Android 8.0+.
             Подписан постоянным ключом — обновления ставятся поверх старой версии без потери базы.
           files: GenImportParser.apk

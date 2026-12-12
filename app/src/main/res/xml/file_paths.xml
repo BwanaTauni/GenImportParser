@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Пути, которые FileProvider отдаёт наружу. OTA-апдейтер качает APK в
+  cacheDir/updates, поэтому установщику нужен доступ именно к этой папке.
+-->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>
