@@ -14,6 +14,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -1532,7 +1535,9 @@ private fun ArenaDialogHeader(
  *  3. «Скроллер-карта» — сегментированный выбор [ScrubberStyle.entries]
  *     (каждый режим со своей подсказкой [ScrubberStyle.hint]), когда шкала
  *     видна, и тактильные переключатели вибро/звука;
- *  4. «Фон и экран» — Switch [AppSettings.particlesEnabled].
+ *  4. «Фон и экран» — Switch [AppSettings.particlesEnabled] и лоток
+ *     «Стиль фона» [BackgroundStyle.entries] со скользящей плашкой:
+ *     выбор применяется на лету, окно настроек остаётся открытым.
  *
  * Каждый элемент сразу пишет в [AppSettings]; диалог лишь отражает
  * состояние, поэтому все изменения видны без кнопки «Сохранить».
@@ -1649,9 +1654,21 @@ private fun SettingsDialog(
                 SettingsSection(title = "ФОН И ЭКРАН") {
                     SettingsToggleRow(
                         title = "Живой фон",
-                        subtitle = "частицы с параллаксом; выкл — статичный фон без сенсора",
+                        subtitle = "процедурный фон с наклоном и касаниями; выкл — статичная заливка",
                         checked = AppSettings.particlesEnabled,
                         onCheckedChange = { AppSettings.applyParticlesEnabled(it) }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Стиль фона",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    BackgroundStyleTray(
+                        current = AppSettings.backgroundStyle,
+                        onPick = { AppSettings.applyBackgroundStyle(it) }
                     )
                 }
             }
@@ -1836,6 +1853,121 @@ private fun ScrubberStyleList(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+/**
+ * Утопленный лоток выбора стиля живого фона: `BackgroundStyle.entries`
+ * строками по 42.dp — превью 36×24.dp, название и подсказка.
+ *
+ * Выбранную строку подсвечивает **плавающая плашка** с акцентной рамкой и
+ * мягкой заливкой: она лежит поверх строк (а не внутри них), поэтому при
+ * смене стиля кадр не мигает между двумя «активными» строками — плашка
+ * просто скользит к новой позиции через `animateDpAsState` + `spring`.
+ * Тап по строке пишет [AppSettings.applyBackgroundStyle] и ничего не
+ * закрывает: окно остаётся открытым, а фон за его полупрозрачными
+ * стенками перестраивается в реальном времени.
+ */
+@Composable
+private fun BackgroundStyleTray(
+    current: BackgroundStyle,
+    onPick: (BackgroundStyle) -> Unit
+) {
+    val entries = BackgroundStyle.entries
+    val rowHeight = 42.dp
+    val selectedIndex = entries.indexOf(current).coerceAtLeast(0)
+    // Пружина с демпфированием 0.78 и жёсткостью 420: плашка долетает
+    // быстро, но без телепорта и без дрожи на финише.
+    val offsetY by animateDpAsState(
+        targetValue = rowHeight * selectedIndex,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "backgroundTrayIndicator"
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ArenaDesign.Shape)
+            .background(ArenaDesign.Background)
+            .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+            .padding(4.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // Плавающая подложка: акцентная рамка + мягкая подсветка.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(rowHeight)
+                    .offset(y = offsetY)
+                    .clip(ArenaDesign.Shape)
+                    .background(ArenaDesign.Accent.copy(alpha = 0.12f))
+                    .border(
+                        BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.7f)),
+                        ArenaDesign.Shape
+                    )
+            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                entries.forEach { style ->
+                    BackgroundStyleRow(
+                        style = style,
+                        active = style == current,
+                        onPick = { onPick(style) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Одна строка лотка: превью, название и подсказка. Высота строго 42.dp. */
+@Composable
+private fun BackgroundStyleRow(
+    style: BackgroundStyle,
+    active: Boolean,
+    onPick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(ArenaDesign.Shape)
+            .clickable(onClick = onPick)
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        BackgroundPreviewThumb(
+            style = style,
+            modifier = Modifier.size(width = 36.dp, height = 24.dp)
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = style.label,
+                color = if (active) ArenaDesign.Accent else ArenaDesign.TextPrimary,
+                fontSize = 11.sp,
+                fontFamily = ArenaDesign.Mono,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = style.hint,
+                color = ArenaDesign.TextMuted,
+                fontSize = 8.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (active) {
+            // Точка-маркер справа: читается и на светлой, и на цветной палитре.
+            Box(
+                modifier = Modifier
+                    .size(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(ArenaDesign.Accent)
+            )
+            Spacer(Modifier.width(6.dp))
         }
     }
 }

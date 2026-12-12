@@ -71,6 +71,37 @@ enum class ScrubberVisibility(val label: String, val hint: String) {
 }
 
 /**
+ * Процедурный стиль живого фона. Все семь режимов перенесены из прототипа
+ * `backgrounds_demo.html`; [label] и [hint] — строка в меню настроек,
+ * [BackgroundPreviewThumb] рисует рядом наглядную миниатюру.
+ *
+ * Порядок объявления — порядок в списке настроек. Первым идёт [PARTICLES]:
+ * это наш откалиброванный фон эпохи v1.0–v1.5.1, он остаётся по умолчанию.
+ */
+enum class BackgroundStyle(val label: String, val hint: String) {
+    /** Планктон — текущий фон приложения: 38 частиц, созвездия, невесомость. */
+    PARTICLES("Планктон", "частицы и созвездия, текущий фон"),
+
+    /** Сияние — дрейфующие градиентные поля и занавеси лучей. */
+    AURORA("Сияние", "мягкие поля света и лучи"),
+
+    /** Поток — частицы, ведомые синус-полем (400 на телефоне). */
+    FLOW("Поток", "живые силовые линии поля"),
+
+    /** Топография — контурные уровни рельефа, горб от тапа. */
+    TOPOGRAPHY("Топография", "контурные уровни рельефа"),
+
+    /** Нейросеть — гекс-решётка с импульсами по связям. */
+    NEURAL("Нейросеть", "гекс-сетка и импульсы"),
+
+    /** Интерференция — кольца трёх источников и магнитные стрелки. */
+    INTERFERENCE("Интерференция", "кольца волн и стрелки поля"),
+
+    /** Призма — геометрические шарды трёх глубин с параллаксом. */
+    PRISM("Призма", "шарды в параллаксе трёх глубин");
+}
+
+/**
  * Настройки приложения: реактивный объект поверх SharedPreferences.
  *
  * Каждое поле — `mutableStateOf`, поэтому Compose перерисовывает экран
@@ -92,7 +123,8 @@ enum class ScrubberVisibility(val label: String, val hint: String) {
  *  - `themeStyle`     — цветовая тема (палитра + акценты + частицы);
  *  - `scrubberStyle`  — один из семи стилей скроллера-карты;
  *  - `scrubberVisibility` — когда шкала видна: при прокрутке или всегда;
- *  - `particlesEnabled` — живой фон с частицами (false — статичный фон).
+ *  - `particlesEnabled` — живой фон с частицами (false — статичный фон);
+ *  - `backgroundStyle` — какой из семи процедурных фонов рисовать.
  */
 object AppSettings {
 
@@ -110,6 +142,7 @@ object AppSettings {
     private const val KEY_SCRUBBER_STYLE = "scrubber_style"
     private const val KEY_SCRUBBER_VISIBILITY = "scrubber_visibility"
     private const val KEY_PARTICLES_ENABLED = "particles_enabled"
+    private const val KEY_BACKGROUND_STYLE = "background_style"
 
     private var prefs: SharedPreferences? = null
 
@@ -121,6 +154,9 @@ object AppSettings {
 
     /** Видимость шкалы по умолчанию: список в покое занимает всю ширину. */
     val DefaultScrubberVisibility: ScrubberVisibility = ScrubberVisibility.ON_SCROLL
+
+    /** Фон по умолчанию: текущий «Планктон» — фон эпохи v1.0–v1.5.1. */
+    val DefaultBackground: BackgroundStyle = BackgroundStyle.PARTICLES
 
     /** Проверять обновления при запуске парсинга. По умолчанию включено. */
     var otaEnabled by mutableStateOf(true)
@@ -167,6 +203,13 @@ object AppSettings {
         private set
 
     /**
+     * Процедурный стиль живого фона: «Планктон», «Сияние», «Поток» и др.
+     * Публичный сеттер закрыт: запись — только через [applyBackgroundStyle].
+     */
+    var backgroundStyle by mutableStateOf(DefaultBackground)
+        private set
+
+    /**
      * Читает сохранённые значения. Вызывается один раз при старте экрана;
      * повторный вызов безопасен — настройки просто перечитываются.
      */
@@ -185,6 +228,7 @@ object AppSettings {
             DefaultScrubberVisibility
         )
         particlesEnabled = store.getBoolean(KEY_PARTICLES_ENABLED, true)
+        backgroundStyle = enumOf(store.getString(KEY_BACKGROUND_STYLE, null), DefaultBackground)
     }
 
     /** Строка из хранилища → элемент enum; неизвестное имя даёт [fallback]. */
@@ -265,6 +309,12 @@ object AppSettings {
     fun applyParticlesEnabled(enabled: Boolean) {
         particlesEnabled = enabled
         prefs?.edit()?.putBoolean(KEY_PARTICLES_ENABLED, enabled)?.apply()
+    }
+
+    /** Процедурный стиль живого фона: «Планктон», «Сияние», «Поток» и др. */
+    fun applyBackgroundStyle(style: BackgroundStyle) {
+        backgroundStyle = style
+        prefs?.edit()?.putString(KEY_BACKGROUND_STYLE, style.name)?.apply()
     }
 
     /**

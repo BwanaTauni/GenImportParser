@@ -110,6 +110,13 @@ val CategoryScrubberLaneWidth = 88.dp
 private val RailTopInset = 185.dp
 private val RailBottomInset = 24.dp
 
+/**
+ * Верхний отступ, пока развёрнутая консоль событий видна на экране:
+ * 12 строк консоли опускают кнопку `▴` ниже 185.dp, и шкала с триггером
+ * отступают до 345.dp, чтобы стрелка сворачивания оставалась кликабельной.
+ */
+private val RailTopInsetConsoleOpen = 345.dp
+
 /** Толщина сегментов: база у края и пик «волны» у линзы (вариант А). */
 private val SegmentBaseWidth = 4.dp
 private val SegmentPeakWidth = 10.dp
@@ -194,6 +201,13 @@ fun CategoryScrubber(
             scrollActive = false
         }
     }
+    // Развёрнутая консоль на экране (список в самом верху): дорожку и триггер
+    // опускаем ниже её кнопки `▴`, иначе нажатие перехватывает триггер шкалы.
+    val consoleExpandedNearTop =
+        EventLog.isConsoleExpanded && listState.firstVisibleItemIndex <= 2
+    val railTopInset =
+        if (consoleExpandedNearTop) RailTopInsetConsoleOpen else RailTopInset
+
     val laneVisible = visibilityMode == ScrubberVisibility.ALWAYS ||
         dragActive || scrollActive
     val laneAlpha by animateFloatAsState(
@@ -398,7 +412,7 @@ fun CategoryScrubber(
             // --- А, Б, В, Г, Д, Ж: вертикальная полоса у правого края.
             val laneModifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = RailTopInset, bottom = RailBottomInset)
+                .padding(top = railTopInset, bottom = RailBottomInset)
                 .fillMaxHeight()
                 .width(CategoryScrubberLaneWidth)
                 .graphicsLayer { alpha = laneAlpha }
@@ -463,7 +477,7 @@ fun CategoryScrubber(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = RailTopInset, bottom = RailBottomInset)
+                    .padding(top = railTopInset, bottom = RailBottomInset)
                     .fillMaxHeight()
                     .width(EdgeTriggerWidth)
                     .pointerInput(style) {
@@ -514,7 +528,7 @@ fun CategoryScrubber(
                 val laneH = laneHeightPx.toFloat().coerceAtLeast(1f)
                 val calloutH = calloutHeightPx.toFloat()
                 val topPx = with(density) {
-                    val railTop = RailTopInset.toPx()
+                    val railTop = railTopInset.toPx()
                     val maxTop = (railTop + laneH - calloutH).coerceAtLeast(railTop)
                     (railTop + lensFraction.coerceIn(0f, 1f) * laneH - calloutH * 0.5f)
                         .coerceIn(railTop, maxTop)
@@ -833,6 +847,45 @@ private fun TextMeasurer.measureMono(
     constraints = Constraints(maxWidth = maxWidthPx.toInt().coerceAtLeast(1))
 )
 
+/**
+ * Подложка под подпись веера: компактная плашка по размеру текста в стиле
+ * «Compact Tags» — тёмная заливка [backgroundAlpha] и тонкая рамка. Нужна,
+ * чтобы подписи «Пептиды», «Ноотропы» читались поверх белых цифр ценников,
+ * которые выезжают из-под правого края карточек при прокрутке.
+ *
+ * [right] — правый край плашки (подпись прижата к оси/панели справа),
+ * [centerY] — вертикальный центр подписи.
+ */
+private fun DrawScope.drawFanLabelPlate(
+    layout: TextLayoutResult,
+    right: Float,
+    centerY: Float,
+    isFocus: Boolean,
+    padH: Float = 3.dp.toPx(),
+    padV: Float = 1.dp.toPx()
+) {
+    val plateW = layout.size.width + padH * 2
+    val plateH = layout.size.height + padV * 2
+    val left = right - plateW
+    val top = centerY - plateH / 2f
+    drawRect(
+        color = ArenaDesign.Background.copy(alpha = 0.84f),
+        topLeft = Offset(left, top),
+        size = Size(plateW, plateH)
+    )
+    val borderColor = if (isFocus) {
+        ArenaDesign.Accent.copy(alpha = 0.55f)
+    } else {
+        ArenaDesign.Border.copy(alpha = 0.55f)
+    }
+    drawRect(
+        color = borderColor,
+        topLeft = Offset(left, top),
+        size = Size(plateW, plateH),
+        style = Stroke(width = 1f)
+    )
+}
+
 /** Вертикальная ось с градиентом и засечками. */
 private fun DrawScope.drawAxis(x: Float, top: Float, bottom: Float, strong: Boolean) {
     val border = ArenaDesign.Border
@@ -1058,10 +1111,18 @@ private fun DrawScope.drawRadarRail(
             weight = if (isFocus) FontWeight.Bold else FontWeight.Normal,
             shadow = shadow
         )
+        // Плашка под подписью: веер не сливается с ценами товаров справа.
+        val labelRight = axisX - 7.dp.toPx()
+        drawFanLabelPlate(
+            layout = layout,
+            right = labelRight,
+            centerY = target,
+            isFocus = isFocus
+        )
         drawText(
             textLayoutResult = layout,
             topLeft = Offset(
-                axisX - 7.dp.toPx() - layout.size.width,
+                labelRight - layout.size.width,
                 target - layout.size.height / 2f
             )
         )
@@ -1344,10 +1405,19 @@ private fun DrawScope.drawFanStrips(
             weight = if (isFocus) FontWeight.Bold else FontWeight.Normal,
             shadow = if (isFocus) Shadow(accent.copy(alpha = 0.4f), blurRadius = 10f) else null
         )
+        // Та же плашка, что в «Радаре»: подпись поверх полосок товаров
+        // и ценников читается без «просвечивания» белых цифр.
+        val labelRight = panelLeft - 6.dp.toPx()
+        drawFanLabelPlate(
+            layout = layout,
+            right = labelRight,
+            centerY = target,
+            isFocus = isFocus
+        )
         drawText(
             textLayoutResult = layout,
             topLeft = Offset(
-                panelLeft - 6.dp.toPx() - layout.size.width,
+                labelRight - layout.size.width,
                 target - layout.size.height / 2f
             )
         )

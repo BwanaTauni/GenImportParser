@@ -22,7 +22,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +82,14 @@ object EventLog {
      */
     var liveStatus by mutableStateOf<String?>(null)
 
+    /**
+     * Развёрнута ли консоль событий. Скроллер-карта читает этот флаг:
+     * у развёрнутой консоли нижний край с кнопкой `▴` уходит ниже 185.dp,
+     * и невидимый правый триггер шкалы обязан отступить вниз, иначе он
+     * перехватывает нажатие вместо кнопки сворачивания.
+     */
+    var isConsoleExpanded by mutableStateOf(false)
+
     /** Добавляет событие и подрезает список до [MAX_ENTRIES] записей. */
     fun log(kind: LogKind, prefix: String, subject: String, detail: String = ""): LogEntry {
         val entry = LogEntry(
@@ -137,7 +144,12 @@ private val consoleTextStyle = TextStyle(
  */
 @Composable
 fun EventConsole(modifier: Modifier = Modifier) {
-    var expanded by remember { mutableStateOf(false) }
+    // Состояние живёт в EventLog: по нему скроллер-карта отодвигает свой
+    // невидимый триггер от кнопки `▴` развёрнутой консоли.
+    val expanded = EventLog.isConsoleExpanded
+    fun setExpanded(value: Boolean) {
+        EventLog.isConsoleExpanded = value
+    }
     val listState = rememberLazyListState()
     val entries = EventLog.entries
     val liveStatus = EventLog.liveStatus
@@ -223,7 +235,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     .align(Alignment.BottomEnd)
                     .width(26.dp)
                     .height(24.dp)
-                    .clickable { expanded = !expanded },
+                    .clickable { setExpanded(!expanded) },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
