@@ -50,6 +50,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -78,7 +79,7 @@ data class ArenaPalette(
 )
 
 /**
- * Дизайн-система Arena.ai Tech-Minimalism: графитово-синий фон,
+ * Дизайн-система GenImport Tech-Minimalism: графитово-синий фон,
  * полупрозрачные карточки, техническая рамка 1.dp, строгие углы 4.dp.
  *
  * Все цвета — `get() = palette.…`, где [palette] читает реактивную
@@ -142,7 +143,7 @@ object ArenaDesign {
         glow = 0f
     )
 
-    /** Строгий графитово-серый стиль как на Arena.ai: платина и янтарь. */
+    /** Строгий графитово-серый стиль: холодная платина и янтарь. */
     private val ArenaGrayPalette = ArenaPalette(
         background = Color(0xFF121316),
         surface = Color(0xFF1B1D22),
@@ -288,22 +289,59 @@ fun Modifier.trackParticleTouches(state: ParticleTouchState): Modifier =
         }
     }
 
+private fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var current: Context? = this
+    while (current != null) {
+        if (current is LifecycleOwner) return current
+        current = (current as? ContextWrapper)?.baseContext
+    }
+    return null
+}
+
 private const val SHAKE_THRESHOLD = 6.5f
 
 /**
- * Калибровка «антигравитации»: сырой акселерометр содержит постоянные 9.8 м/с²,
- * поэтому базовый вектор (baseX, baseY) запоминается при первом событии и при
- * каждом ON_RESUME. Для дрейфа используется только отклонение raw - base,
- * а база мягко догоняет сырые показания low-pass фильтром 0.992 / 0.008.
- * Более медленный фильтр держит наклон дольше, поэтому поток частиц
- * от наклона телефона ощущается заметнее.
+ * Калибровка «телефон в руке».
+ *
+ * Сырой акселерометр всегда содержит постоянную g, а поза руки у каждого
+ * своя. Если принять первый отсчёт за ноль, то телефон, взятый в руку,
+ * качает фон резкими рывками. Поэтому:
+ *
+ *  - 15 стартовых отсчётов ([calibrationSamples]) усредняются как
+ *    естественная поза смартфона в руке; процесс повторяется на каждом
+ *    `ON_RESUME`, потому что после возврата из кармана поза всегда другая;
+ *  - пока идёт усреднение, наклоны молчат (tilt = 0), чтобы первый же
+ *    отсчёт не дёрнул картинку;
+ *  - отклонение проходит мягкую мёртвую зону [deadzone]: микротремор руки
+ *    и вибрация на столе не трогают фон;
+ *  - база догоняет позу фильтром 0.985 / 0.015, поэтому медленный наклон
+ *    телефона ощущается как вес, а не как ступенька;
+ *  - наклон ограничен [maxTilt] и сглажен по времени [tiltResponse]:
+ *    движение весомое, инерционное и плавное.
  */
 private class SensorDrift {
+
+    /** Наклон в пределах ±[maxTilt]: больше физически бессмысленно. */
+    companion object {
+        const val calibrationSamples = 15
+        const val deadzone = 0.35f
+        const val maxTilt = 6f
+        const val lowPassBase = 0.985f
+        const val lowPassNew = 0.015f
+
+        /** Доля догона за кадр для уже отфильтрованного наклона. */
+        const val tiltResponse = 0.16f
+    }
+
     @Volatile
     var baseX = 0f
 
     @Volatile
     var baseY = 0f
+
+    /** Сколько отсчётов осталось осреднить до начала работы. */
+    @Volatile
+    var samplesLeft = 0
 
     @Volatile
     var calibrated = false
@@ -314,36 +352,85 @@ private class SensorDrift {
     @Volatile
     var tiltY = 0f
 
+    /** Сглаженный наклон, который читает фон. */
+    @Volatile
+    var smoothX = 0f
+
+    @Volatile
+    var smoothY = 0f
+
     @Volatile
     var impulse = 0f
 
-    /** Вызывается на ON_RESUME: следующий отсчёт сенсора станет новой точкой покоя. */
+    private var sumX = 0f
+    private var sumY = 0f
+
+    /**
+     * Вызывается на старте и на ON_RESUME: начинается усреднение новой позы.
+     * Пока идут 15 отсчётов, фон получает нулевой наклон — никаких рывков.
+     */
     fun resetCalibration() {
         calibrated = false
+        samplesLeft = calibrationSamples
+        sumX = 0f
+        sumY = 0f
         baseX = 0f
         baseY = 0f
         tiltX = 0f
         tiltY = 0f
+        smoothX = 0f
+        smoothY = 0f
         impulse = 0f
     }
 
     fun onAcceleration(x: Float, y: Float, z: Float) {
         if (!calibrated) {
-            baseX = x
-            baseY = y
-            calibrated = true
-        } else {
-            baseX = baseX * 0.992f + x * 0.008f
-            baseY = baseY * 0.992f + y * 0.008f
+            sumX += x
+            sumY += y
+            samplesLeft--
+            if (samplesLeft <= 0) {
+                baseX = sumX / calibrationSamples
+                baseY = sumY / calibrationSamples
+                calibrated = true
+            }
+            // Встряску ловим даже во время калибровки: она не зависит от нуля.
+            updateImpulse(x, y, z)
+            return
         }
-        tiltX = x - baseX
-        tiltY = y - baseY
 
+        baseX = baseX * lowPassBase + x * lowPassNew
+        baseY = baseY * lowPassBase + y * lowPassNew
+
+        tiltX = withDeadzone(x - baseX)
+        tiltY = withDeadzone(y - baseY)
+        updateImpulse(x, y, z)
+    }
+
+    /** Мёртвая зона: под [deadzone] наклон ровно ноль, выше — линейно. */
+    private fun withDeadzone(value: Float): Float {
+        val magnitude = abs(value)
+        if (magnitude <= deadzone) return 0f
+        val beyond = (magnitude - deadzone).coerceAtMost(maxTilt)
+        return if (value < 0f) -beyond else beyond
+    }
+
+    private fun updateImpulse(x: Float, y: Float, z: Float) {
         val magnitude = sqrt(x * x + y * y + z * z)
         val delta = abs(magnitude - SensorManager.GRAVITY_EARTH)
         if (delta > SHAKE_THRESHOLD) {
             impulse = (delta - SHAKE_THRESHOLD).coerceAtMost(14f)
         }
+    }
+
+    /**
+     * Временное сглаживание наклона и затухание встряски. Вызывается раз в
+     * кадр до отрисовки фона: даже если сенсор прислал резкий скачок,
+     * картинка идёт к новой позе плавно, по [tiltResponse].
+     */
+    fun smooth(dt: Float) {
+        val k = (tiltResponse * dt * 60f).coerceIn(0f, 1f)
+        smoothX += (tiltX - smoothX) * k
+        smoothY += (tiltY - smoothY) * k
     }
 
     fun decay(dt: Float) {
@@ -549,16 +636,6 @@ private class ParticleField(
         }
     }
 }
-
-private fun Context.findLifecycleOwner(): LifecycleOwner? {
-    var current: Context? = this
-    while (current != null) {
-        if (current is LifecycleOwner) return current
-        current = (current as? ContextWrapper)?.baseContext
-    }
-    return null
-}
-
 /* ==========================================================================
    ЖИВЫЕ ФОНЫ v1.6 — общая шина движения
    --------------------------------------------------------------------------
@@ -675,140 +752,322 @@ private interface BackgroundEngine {
 }
 
 /* ==========================================================================
-   1 · AURORA — «Сияние»: дрейфующие градиентные поля и занавеси лучей
+   CONSTELLATIONS — «Созвездия»: фон по умолчанию (бывший «Планктон»)
+   --------------------------------------------------------------------------
+   Наш проверенный звёздный планктон: 38 частиц на трёх глубинах, параллакс,
+   плавный дрейф без скачков и линии-созвездия между соседями. Физика —
+   ParticleField из v1.5.1 без изменений: крейсерское плавание, мягкое
+   возвращение к базовой скорости, тороидальный перенос через края.
+   Наклон и встряска приходят из SensorDrift, палец отталкивает частицы
+   волной и притягивает их, когда прижат.
    ========================================================================== */
 
-private class AuroraEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+private class ConstellationsEngine(
+    private val motion: BackgroundMotion,
+    private val count: Int,
+    private val minRadiusPx: Float,
+    private val maxRadiusPx: Float
+) : BackgroundEngine {
 
-    private class Band(
-        val phase: Float,
+    private val field = ParticleField(count, minRadiusPx, maxRadiusPx)
+    private var width = 0f
+    private var height = 0f
+    private var linkDistance = 0f
+    private var lineStroke = 1f
+    private var touchRadius = 0f
+
+    fun configure(linkDistancePx: Float, lineStrokePx: Float, touchRadiusPx: Float) {
+        linkDistance = linkDistancePx
+        lineStroke = lineStrokePx
+        touchRadius = touchRadiusPx
+    }
+
+    override fun resize(width: Float, height: Float) {
+        if (width <= 0f || height <= 0f) return
+        // ParticleField сам решает, когда пересобрать точки и когда просто
+        // запомнить новый размер — при выезде клавиатуры частицы не прыгают.
+        field.ensureSize(width, height)
+        this.width = width
+        this.height = height
+    }
+
+    override fun update(motion: BackgroundMotion) {
+        field.update(
+            dt = motion.dt,
+            driftX = motion.driftX,
+            driftY = motion.driftY,
+            impulse = motion.impulse,
+            touch = if (motion.hasTouch) Offset(motion.touchX, motion.touchY) else null,
+            touchRadius = touchRadius,
+            phase = motion.time.toDouble()
+        )
+    }
+
+    override fun draw(scope: DrawScope) {
+        if (width <= 0f || height <= 0f) return
+        field.draw(
+            scope = scope,
+            linkDistance = linkDistance,
+            lineStroke = lineStroke,
+            phase = motion.time.toDouble()
+        )
+    }
+}
+
+/* ==========================================================================
+   FROSTED_GLASS — «Стекло»: матовые пластины, скошенные грани, блик по краю
+   --------------------------------------------------------------------------
+   Нейтральный абстрактный эффект без кричащих цветов: 14 крупных
+   полупрозрачных пластин на трёх слоях глубины медленно дрейфуют.
+   У каждой пластины есть:
+     • заливка — очень спокойная, в цвете панели темы (surface/border);
+     • скос — светлая грань толщиной 1–2 px по верхней и левой кромке;
+     • specular-блик — короткий яркий штрих на кромке, который переливается
+       вдоль грани в зависимости от наклона телефона: тилт задаёт «угол
+       освещения», и блик скользит по пластине, как по стеклу на свету;
+     • преломление при касании — пластины рядом с пальцем слегка
+       раздвигаются в стороны и получают более яркую кромку.
+   ========================================================================== */
+
+private class FrostedGlassEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+
+    private companion object {
+        /** Всего пластин: 12–16 по ТЗ, берём середину. */
+        const val PLATES = 14
+        /** Радиус влияния пальца в «демо-пространстве» прототипа. */
+        const val TOUCH_REACH = 150f
+    }
+
+    /**
+     * Пластина: позиция, размер, угол, глубина. [tiltX]/[tiltY] — наклон
+     * гранёного стекла относительно экрана, он даёт перекос проекции.
+     */
+    private class Plate(
+        var x: Float,
+        var y: Float,
+        val w: Float,
+        val h: Float,
+        val angle: Float,
+        val depth: Float,
         val speed: Float,
-        val amp: Float,
-        val y: Float,
-        val r: Float,
-        val hueMix: Float,
-        val sway: Float
-    )
+        val phase: Float,
+        /** Смещение блика вдоль кромки, 0..1. */
+        val glossPhase: Float,
+        /** Слой: 0 — дальний, 2 — ближний. */
+        val layer: Int
+    ) {
+        var vx = 0f
+        var vy = 0f
+    }
 
-    private val bands = ArrayList<Band>(5)
-    private val random = Random(0xA17A5EED)
+    /** Пластины, отсортированные по глубине один раз: в кадре нет аллокаций. */
+    private var drawOrder: List<Plate> = emptyList()
+
+    private val plates = ArrayList<Plate>(PLATES)
+    private val random = Random(0x6FA57EED)
     private var width = 0f
     private var height = 0f
     private var k = 1f
 
     override fun resize(width: Float, height: Float) {
         if (width <= 0f || height <= 0f) return
-        if (bands.isNotEmpty() &&
+        if (plates.isNotEmpty() &&
             abs(width - this.width) < 1f && abs(height - this.height) < 1f
         ) return
         this.width = width
         this.height = height
         k = width / DEMO_BASE_WIDTH
-        bands.clear()
-        repeat(5) {
-            bands.add(
-                Band(
-                    phase = random.nextFloat() * TAU,
-                    speed = 0.06f + random.nextFloat() * 0.08f,
-                    amp = (0.09f + random.nextFloat() * 0.16f) * height,
-                    y = (-0.07f + random.nextFloat() * 1.14f) * height,
-                    r = (0.21f + random.nextFloat() * 0.19f) * height,
-                    hueMix = 0.15f + random.nextFloat() * 0.7f,
-                    sway = 0.4f + random.nextFloat() * 0.7f
+        if (plates.isEmpty()) {
+            repeat(PLATES) { index ->
+                val layer = index % 3
+                // Чем ближе слой, тем крупнее и контрастнее пластина.
+                val scale = 0.55f + layer * 0.25f
+                plates.add(
+                    Plate(
+                        x = random.nextFloat() * width,
+                        y = random.nextFloat() * height,
+                        w = (74f + random.nextFloat() * 86f) * scale * k,
+                        h = (96f + random.nextFloat() * 140f) * scale * k,
+                        angle = (-14f + random.nextFloat() * 28f) * (1f + layer * 0.3f),
+                        depth = 0.3f + layer * 0.3f + random.nextFloat() * 0.1f,
+                        speed = (2.2f + random.nextFloat() * 3.4f) * (0.4f + layer * 0.35f),
+                        phase = random.nextFloat() * TAU,
+                        glossPhase = random.nextFloat(),
+                        layer = layer
+                    )
                 )
-            )
+            }
+        } else {
+            for (plate in plates) {
+                plate.x = plate.x.coerceIn(0f, width)
+                plate.y = plate.y.coerceIn(0f, height)
+            }
         }
+        drawOrder = plates.sortedBy { it.depth }
     }
 
-    override fun update(motion: BackgroundMotion) = Unit
+    override fun update(motion: BackgroundMotion) {
+        if (width <= 0f || height <= 0f || plates.isEmpty()) return
+        val ff = motion.frameFactor
+        if (ff <= 0f) return
+        val t = motion.time
+        for (plate in plates) {
+            val parallax = 0.35f + plate.depth * 0.9f
+            // Медленный дрейф по замкнутой синусоиде — без выхода за экран.
+            var dx = fsin(t * 0.12f + plate.phase) * plate.speed * k * ff
+            var dy = fcos(t * 0.09f + plate.phase * 1.3f) * plate.speed * k * ff
+            // Наклон телефона сдвигает слои с параллаксом: ближние сильнее.
+            dx += motion.tiltX * 0.55f * parallax * k * ff
+            dy += motion.tiltY * 0.55f * parallax * k * ff
 
-    /** Энергия касания: пятна «загораются» рядом с пальцем. */
-    private fun energyAt(x: Float, y: Float): Float {
-        if (!motion.hasTouch) return 0f
-        val d = fhypot(x - motion.touchX, y - motion.touchY)
-        val sigma = 140f * k
-        val e = fexp(-(d * d) / (2f * sigma * sigma))
-        return (e + motion.impulse * 0.04f).coerceAtMost(1.4f)
+            if (motion.hasTouch) {
+                val tx = plate.x - motion.touchX
+                val ty = plate.y - motion.touchY
+                val d = fhypot(tx, ty).coerceAtLeast(1f)
+                val reach = TOUCH_REACH * k
+                if (d < reach) {
+                    // Раздвижение: пластины «расступаются» перед пальцем.
+                    val force = (1f - d / reach) * 2.6f * plate.depth
+                    plate.vx += (tx / d) * force * 0.22f * ff
+                    plate.vy += (ty / d) * force * 0.22f * ff
+                }
+            }
+            plate.vx = plate.vx * 0.9f + dx
+            plate.vy = plate.vy * 0.9f + dy
+            plate.x += plate.vx * 0.16f
+            plate.y += plate.vy * 0.16f
+
+            // Мягкий тороидальный перенос: пластина уходит за край и
+            // возвращается с противоположной стороны, не «телепортируясь»
+            // в поле зрения (перенос с запасом на половину размера).
+            val padX = plate.w * 0.8f
+            val padY = plate.h * 0.8f
+            if (plate.x < -padX) plate.x = width + padX
+            if (plate.x > width + padX) plate.x = -padX
+            if (plate.y < -padY) plate.y = height + padY
+            if (plate.y > height + padY) plate.y = -padY
+        }
     }
 
     override fun draw(scope: DrawScope) {
-        if (width <= 0f || height <= 0f) return
-        val t = motion.time
+        if (width <= 0f || height <= 0f || plates.isEmpty()) return
+        val palette = ArenaDesign.palette
+        val border = palette.border
+        val surface = palette.surface
         val accent = ArenaDesign.Accent
-        val secondary = ArenaDesign.AccentSecondary
-        val glowBoost = if (ArenaDesign.Glow > 0f) 0.07f else 0f
+        val t = motion.time
+        // Наклон задаёт «угол света»: блик скользит вдоль кромки.
+        val lightAngle = motion.tiltX * 0.9f + motion.tiltY * 0.45f
 
-        // Пять мягких пятен аддитивно («lighter» в прототипе).
-        for (i in bands.indices) {
-            val b = bands[i]
-            val drift = fsin(t * b.speed + b.phase) * b.amp * b.sway
-            val x = width * 0.5f + drift +
-                motion.tiltX * (40f + i * 26f) * k
-            val y = b.y + fsin(t * b.speed * 1.7f + b.phase * 2f) * 90f * k +
-                motion.tiltY * (34f + i * 18f) * k
-            val rr = b.r * (1f + 0.12f * fsin(t * 0.4f + b.phase))
-            val energy = energyAt(x, y)
-            val a0 = 0.26f + 0.14f * energy + glowBoost
-            val col = lerp(accent, secondary, b.hueMix)
-            val brush = Brush.radialGradient(
-                colors = listOf(
-                    col.atAlpha(a0),
-                    col.atAlpha(a0 * 0.35f),
-                    col.atAlpha(0f)
-                ),
-                center = Offset(x, y),
-                radius = rr
-            )
-            scope.drawCircle(
-                brush = brush,
-                radius = rr,
-                center = Offset(x, y),
-                blendMode = BlendMode.Plus
-            )
-        }
+        // Дальние слои рисуем первыми: они бледнее и лежат под ближними.
+        for (plate in drawOrder) {
+            val layerAlpha = 0.045f + plate.depth * 0.075f
+            val halfW = plate.w / 2f
+            val halfH = plate.h / 2f
 
-        // Двенадцать вертикальных «занавесей» — техно-силуэт сияния.
-        for (i in 0 until 12) {
-            val gx = (i + 0.5f) / 12f * width + fsin(t * 0.5f + i) * 14f * k +
-                motion.tiltX * 20f * k
-            val alpha = 0.10f + 0.06f * fsin(t * 0.9f + i * 1.7f)
-            val y0 = height * 0.05f + fsin(t * 0.4f + i) * 30f * k
-            val y1 = height * 0.9f + fcos(t * 0.3f + i) * 40f * k
-            val path = Path()
-            path.moveTo(gx, y0)
-            path.cubicTo(
-                gx + fsin(t + i) * 30f * k, height * 0.35f,
-                gx - 30f * k, height * 0.6f,
-                gx, y1
-            )
-            scope.drawPath(
-                path = path,
-                color = accent.atAlpha(alpha),
-                style = Stroke(width = 1f * k)
-            )
-        }
+            scope.withTransform(
+                transformBlock = {
+                    translate(plate.x, plate.y)
+                    rotate(degrees = plate.angle, pivot = Offset.Zero)
+                },
+                drawBlock = {
+                    // Тело пластины: спокойная заливка в цвете панели темы.
+                    drawRect(
+                        color = surface.copy(alpha = layerAlpha * 1.25f),
+                        topLeft = Offset(-halfW, -halfH),
+                        size = Size(plate.w, plate.h)
+                    )
+                    // Внутренняя тонкая рамка — «матовое стекло в оправе».
+                    drawRect(
+                        color = border.copy(alpha = 0.20f + plate.depth * 0.18f),
+                        topLeft = Offset(-halfW, -halfH),
+                        size = Size(plate.w, plate.h),
+                        style = Stroke(width = 1f * k)
+                    )
+                    // Скос: светлая грань по верхней и левой кромке.
+                    val bevel = accent.copy(alpha = 0.06f + plate.depth * 0.07f)
+                    drawLine(
+                        color = bevel,
+                        start = Offset(-halfW, -halfH),
+                        end = Offset(halfW, -halfH),
+                        strokeWidth = 1.6f * k
+                    )
+                    drawLine(
+                        color = bevel,
+                        start = Offset(-halfW, -halfH),
+                        end = Offset(-halfW, halfH),
+                        strokeWidth = 1.6f * k
+                    )
+                    // Тёмная нижняя грань: объём без цветных акцентов.
+                    drawLine(
+                        color = Color.Black.copy(alpha = 0.18f + plate.depth * 0.12f),
+                        start = Offset(-halfW, halfH),
+                        end = Offset(halfW, halfH),
+                        strokeWidth = 1.4f * k
+                    )
 
-        // Неоновая тема: мягкая фиолетовая вуаль к краям.
-        val glow = ArenaDesign.Glow
-        if (glow > 0f) {
-            val brush = Brush.radialGradient(
-                colors = listOf(
-                    Color.Transparent,
-                    accent.atAlpha(0.10f * glow)
-                ),
-                center = Offset(width / 2f, height / 2f),
-                radius = height * 0.75f
+                    // Specular-блик: короткий штрих, скользящий по верхней
+                    // кромке в зависимости от наклона телефона.
+                    val glossRaw = plate.glossPhase +
+                        lightAngle * (0.35f + plate.depth * 0.25f) +
+                        fsin(t * 0.5f + plate.phase) * 0.12f
+                    // Нормализация в 0..1: lightAngle бывает отрицательным,
+                    // а Float.mod() вернул бы отрицательную фазу блика.
+                    val glossCenter = glossRaw - floor(glossRaw)
+                    val glossLength = plate.w * (0.18f + plate.depth * 0.14f)
+                    val glossStart = -halfW + glossCenter * plate.w - glossLength / 2f
+                    val glossEnd = glossStart + glossLength
+                    val x0 = glossStart.coerceIn(-halfW, halfW)
+                    val x1 = glossEnd.coerceIn(-halfW, halfW)
+                    if (x1 > x0) {
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.10f + plate.depth * 0.16f),
+                            start = Offset(x0, -halfH),
+                            end = Offset(x1, -halfH),
+                            strokeWidth = 2.2f * k,
+                            cap = StrokeCap.Round
+                        )
+                        // Мягкое продолжение блика на боковую грань.
+                        val sideRaw = glossCenter + 0.18f
+                        val side = sideRaw - floor(sideRaw)
+                        val sideY = -halfH + side * plate.h
+                        val sideLen = plate.h * (0.10f + plate.depth * 0.10f)
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.06f + plate.depth * 0.10f),
+                            start = Offset(-halfW, sideY),
+                            end = Offset(-halfW, (sideY + sideLen).coerceAtMost(halfH)),
+                            strokeWidth = 1.8f * k,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
             )
-            scope.drawRect(brush = brush)
+
+            // Кромка у пальца светится ярче: «палец прижимается к стеклу».
+            if (motion.hasTouch) {
+                val d = fhypot(plate.x - motion.touchX, plate.y - motion.touchY)
+                val reach = TOUCH_REACH * k
+                if (d < reach) {
+                    val glow = (1f - d / reach) * 0.16f
+                    scope.drawGlowDot(
+                        x = plate.x,
+                        y = plate.y,
+                        radius = (plate.w * 0.55f).coerceAtLeast(24f * k),
+                        color = accent,
+                        alpha = glow
+                    )
+                }
+            }
         }
     }
 }
 
 /* ==========================================================================
-   2 · FLOW — «Поток»: частицы, ведомые синус-полем
-   400 частиц, у каждой — хвост-история из TRAIL точек: Composic Canvas не
-   копит кадры, поэтому длинный след «Потока» собирается из последних
-   позиций частицы, а не из вековой вуали, как в HTML-прототипе.
+   FLOW — «Поток»: 400 частиц в векторном синус-поле
+   Каждая частица помнит историю из TRAIL позиций: Compose Canvas не копит
+   кадры, поэтому шлейф «Потока» собирается из последних точек, а не из
+   вековой вуали, как в HTML-прототипе. Наклон задаёт течение, палец —
+   вихрь: поле у пальца закручивается вокруг точки касания.
    ========================================================================== */
 
 private class FlowEngine(
@@ -817,10 +1076,10 @@ private class FlowEngine(
 ) : BackgroundEngine {
 
     private companion object {
-        const val TRAIL = 10
+        const val TRAIL = 12
     }
 
-    private class FlowParticle(
+    private class Speck(
         var x: Float,
         var y: Float,
         var life: Float,
@@ -848,7 +1107,10 @@ private class FlowEngine(
         }
     }
 
-    private val particles = ArrayList<FlowParticle>(particleCount)
+    /** Буфер результата [field]: x и y, без аллокаций в кадре. */
+    private val fieldOut = FloatArray(2)
+
+    private val particles = ArrayList<Speck>(particleCount)
     private val random = Random(0xF10A7EED)
     private var width = 0f
     private var height = 0f
@@ -864,7 +1126,7 @@ private class FlowEngine(
         k = width / DEMO_BASE_WIDTH
         if (particles.isEmpty()) {
             repeat(particleCount) {
-                val p = FlowParticle(
+                val p = Speck(
                     x = random.nextFloat() * width,
                     y = random.nextFloat() * height,
                     life = random.nextFloat(),
@@ -888,25 +1150,20 @@ private class FlowEngine(
     }
 
     /** Синус-поле прототипа, вычисленное в «демо-пространстве» 390 px. */
-    private fun fieldX(x: Float, y: Float): Float {
+    /**
+     * Поле в точке: синусовая основа + течение от наклона + вихрь у пальца.
+     * Результат пишется в [fieldOut] (x, y), чтобы не аллоцировать пару
+     * Float на каждую из 400 частиц в каждом кадре.
+     *
+     * У пальца поле не просто отталкивает: радиальная составляющая придаёт
+     * объём, а тангенциальная закручивает поток вокруг точки касания —
+     * частицы обходят палец по дуге и уходят по касательной, как в вихре.
+     */
+    private fun field(x: Float, y: Float) {
         val t = motion.time * 0.35f
         var fx = fsin(y / k * 0.012f + t) + 0.6f * fcos(x / k * 0.008f - t * 0.7f)
-        fx += motion.tiltX * 1.1f
-        if (motion.hasTouch) {
-            val dx = x - motion.touchX
-            val dy = y - motion.touchY
-            val d = fhypot(dx, dy).coerceAtLeast(0.001f)
-            val reach = 170f * k
-            if (d < reach) {
-                fx += (dx / d) * (1f - d / reach) * 2.2f
-            }
-        }
-        return fx
-    }
-
-    private fun fieldY(x: Float, y: Float): Float {
-        val t = motion.time * 0.35f
         var fy = fcos(x / k * 0.014f - t * 0.9f) + 0.6f * fsin(y / k * 0.010f + t * 0.6f)
+        fx += motion.tiltX * 1.1f
         fy += motion.tiltY * 1.1f
         if (motion.hasTouch) {
             val dx = x - motion.touchX
@@ -914,10 +1171,19 @@ private class FlowEngine(
             val d = fhypot(dx, dy).coerceAtLeast(0.001f)
             val reach = 170f * k
             if (d < reach) {
-                fy += (dy / d) * (1f - d / reach) * 2.2f
+                val falloff = 1f - d / reach
+                val nx = dx / d
+                val ny = dy / d
+                // Радиальное отталкивание: частицы не «прошивают» палец.
+                val radial = falloff * 2.2f
+                // Тангенциальная закрутка: сила растёт к центру, но не в нём.
+                val swirl = falloff * falloff * 3.4f
+                fx += nx * radial - ny * swirl
+                fy += ny * radial + nx * swirl
             }
         }
-        return fy
+        fieldOut[0] = fx
+        fieldOut[1] = fy
     }
 
     override fun update(motion: BackgroundMotion) {
@@ -925,8 +1191,9 @@ private class FlowEngine(
         val ff = motion.frameFactor
         if (ff <= 0f) return
         for (p in particles) {
-            val fx = fieldX(p.x, p.y)
-            val fy = fieldY(p.x, p.y)
+            field(p.x, p.y)
+            val fx = fieldOut[0]
+            val fy = fieldOut[1]
             val length = fhypot(fx, fy).coerceAtLeast(0.001f)
             val wiggle = 0.8f + 0.5f * fsin(motion.time + p.wob)
             // k переводит «пиксели демо-пространства» в пиксели экрана,
@@ -998,23 +1265,506 @@ private class FlowEngine(
         }
     }
 }
-
 /* ==========================================================================
-   3 · TOPO — «Топография»: контурные уровни рельефа
-   26 волнистых линий; касание поднимает локальный горб, волны огибают его.
+   FRACTAL_NET — «Фрактальная сеть»: многослойные гексагональные кластеры
+   --------------------------------------------------------------------------
+   Никаких мелких точек: экран держат крупные и средние шестигранные
+   кластеры, у каждого — внешний гексагон, вложенный повёрнутый гексагон
+   и радиальные рёбра между ними. Кластеры разнесены по трём слоям
+   параллакса: дальние мельче и бледнее, ближние крупнее и контрастнее.
+   Под кластерами — мягкое переливающееся световое поле, чтобы сеть не
+   висела в чёрной пустоте.
+
+   Палец: ближайшие кластеры стягиваются к точке касания, их внутренняя
+   геометрия раскрывается (растёт угол вложенного гексагона и контраст
+   рёбер), а сами они подсвечиваются акцентным цветом палитры.
    ========================================================================== */
 
-private class TopoEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+private class FractalNetEngine(private val motion: BackgroundMotion) : BackgroundEngine {
 
     private companion object {
-        const val LINES = 26
-        const val STEP_PX = 7f
-        const val GRID_PX = 26f
+        /** Полный набор кластеров: 9–13, по 3–4 на слой. */
+        const val CLUSTERS = 11
+        const val TOUCH_REACH = 210f
+        const val INNER_ROTATION_SPEED = 0.10f
+    }
+
+    private class Cluster(
+        val x0: Float,
+        val y0: Float,
+        val radius: Float,
+        val layer: Int,
+        val seed: Float,
+        val driftX: Float,
+        val driftY: Float,
+        val driftPhase: Float
+    ) {
+        var x = 0f
+        var y = 0f
+        var radiusNow = 0f
+
+        /** Раскрытие внутренней геометрии: 0 — покой, 1 — полностью раскрыт. */
+        var open = 0f
+    }
+
+    /** Кластеры по слоям, отсортированные один раз: кадр без аллокаций. */
+    private var drawOrder: List<Cluster> = emptyList()
+
+    private val clusters = ArrayList<Cluster>(CLUSTERS)
+    private val random = Random(0xF7AC7A1E)
+    private var width = 0f
+    private var height = 0f
+    private var k = 1f
+
+    override fun resize(width: Float, height: Float) {
+        if (width <= 0f || height <= 0f) return
+        if (clusters.isNotEmpty() &&
+            abs(width - this.width) < 1f && abs(height - this.height) < 1f
+        ) return
+        this.width = width
+        this.height = height
+        k = width / DEMO_BASE_WIDTH
+        if (clusters.isEmpty()) {
+            repeat(CLUSTERS) { index ->
+                val layer = index % 3
+                val depthScale = 0.72f + layer * 0.26f
+                val cx = random.nextFloat() * width
+                val cy = random.nextFloat() * height
+                clusters.add(
+                    Cluster(
+                        x0 = cx,
+                        y0 = cy,
+                        radius = (46f + random.nextFloat() * 34f) * depthScale * k,
+                        layer = layer,
+                        seed = random.nextFloat() * TAU,
+                        driftX = (14f + random.nextFloat() * 16f) * depthScale * k,
+                        driftY = (10f + random.nextFloat() * 14f) * depthScale * k,
+                        driftPhase = random.nextFloat() * TAU
+                    )
+                )
+                clusters.last().x = cx
+                clusters.last().y = cy
+                clusters.last().radiusNow = clusters.last().radius
+            }
+        }
+        drawOrder = clusters.sortedBy { it.layer }
+    }
+
+    override fun update(motion: BackgroundMotion) {
+        if (width <= 0f || height <= 0f || clusters.isEmpty()) return
+        val ff = motion.frameFactor
+        if (ff <= 0f) return
+        val t = motion.time
+        val reach = TOUCH_REACH * k
+        for (cluster in clusters) {
+            // Дрейф по эллипсу: у каждого кластера своя фаза и амплитуда.
+            var tx = cluster.x0 + fsin(t * 0.10f + cluster.driftPhase) * cluster.driftX
+            var ty = cluster.y0 + fcos(t * 0.08f + cluster.driftPhase * 1.4f) * cluster.driftY
+            // Наклон плавно сдвигает слои на разную величину.
+            tx += motion.tiltX * 2.6f * k * (0.4f + cluster.layer * 0.35f)
+            ty += motion.tiltY * 2.6f * k * (0.4f + cluster.layer * 0.35f)
+
+            var targetOpen = 0f
+            var targetRadius = cluster.radius
+
+            if (motion.hasTouch) {
+                val dx = motion.touchX - tx
+                val dy = motion.touchY - ty
+                val d = fhypot(dx, dy).coerceAtLeast(1f)
+                if (d < reach) {
+                    val pull = (1f - d / reach)
+                    // Стягивание к пальцу: ближние идут быстрее.
+                    val attraction = pull * pull * (0.45f + cluster.layer * 0.22f)
+                    tx += dx * attraction * 0.55f
+                    ty += dy * attraction * 0.55f
+                    targetOpen = pull
+                    // Раскрытие и небольшой рост при близком касании.
+                    targetRadius = cluster.radius * (1f + pull * 0.18f)
+                }
+            }
+
+            // Мягкое движение к цели — без рывков и телепортов.
+            val follow = (0.10f * ff).coerceIn(0f, 1f)
+            cluster.x += (tx - cluster.x) * follow
+            cluster.y += (ty - cluster.y) * follow
+            cluster.open += (targetOpen - cluster.open) * (0.12f * ff).coerceIn(0f, 1f)
+            cluster.radiusNow += (targetRadius - cluster.radiusNow) * (0.10f * ff).coerceIn(0f, 1f)
+        }
+    }
+
+    /** Вершины правильного шестиугольника со смещением угла. */
+    private fun hexPath(cx: Float, cy: Float, radius: Float, rotation: Float): Path {
+        val path = Path()
+        for (corner in 0 until 6) {
+            val angle = rotation + corner * (TAU / 6f)
+            val px = cx + fcos(angle) * radius
+            val py = cy + fsin(angle) * radius
+            if (corner == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        path.close()
+        return path
+    }
+
+    override fun draw(scope: DrawScope) {
+        if (width <= 0f || height <= 0f || clusters.isEmpty()) return
+        val accent = ArenaDesign.Accent
+        val secondary = ArenaDesign.AccentSecondary
+        val t = motion.time
+
+        // Мягкое переливающееся световое поле под сетью: два огромных
+        // радиальных пятна, которые медленно дышат по фазе.
+        val driftA = fsin(t * 0.05f) * 0.10f
+        scope.drawGlowDot(
+            x = width * (0.30f + driftA),
+            y = height * 0.34f,
+            radius = width * 0.85f,
+            color = accent,
+            alpha = 0.055f
+        )
+        scope.drawGlowDot(
+            x = width * (0.72f - driftA),
+            y = height * 0.68f,
+            radius = width * 0.70f,
+            color = secondary,
+            alpha = 0.042f
+        )
+
+        // Сначала дальние слои, затем ближние: честная глубина сцены.
+        for (cluster in drawOrder) {
+            val depthAlpha = 0.30f + cluster.layer * 0.20f
+            val baseRotation = cluster.seed + t * INNER_ROTATION_SPEED * (1f + cluster.layer * 0.4f)
+            // В покое вложенный гексагон повёрнут на 30°, при касании
+            // раскрывается до 90° — внутренняя геометрия «раскрывается».
+            val innerRotation = baseRotation + (0.52f + cluster.open * 1.05f)
+            val innerRadius = cluster.radiusNow * (0.52f + cluster.open * 0.10f)
+            val outer = hexPath(cluster.x, cluster.y, cluster.radiusNow, baseRotation)
+            val inner = hexPath(cluster.x, cluster.y, innerRadius, innerRotation)
+
+            // Заливка внешнего гексагона — едва заметная стеклянная подложка.
+            scope.drawPath(
+                path = outer,
+                color = ArenaDesign.Surface.copy(alpha = 0.10f + cluster.layer * 0.03f)
+            )
+            // Внешний контур: ярче и контрастнее к ближним слоям и к пальцу.
+            val edgeAlpha = depthAlpha * (0.55f + cluster.open * 0.65f)
+            scope.drawPath(
+                path = outer,
+                color = accent.atAlpha(edgeAlpha),
+                style = Stroke(width = (1.4f + cluster.layer * 0.5f) * k)
+            )
+            // Вложенный гексагон: главный «фрактальный» признак.
+            scope.drawPath(
+                path = inner,
+                color = secondary.atAlpha(edgeAlpha * 0.8f),
+                style = Stroke(width = (1.1f + cluster.layer * 0.35f) * k)
+            )
+
+            // Радиальные рёбра между внешним и вложенным гексагоном.
+            val ribs = Path()
+            for (corner in 0 until 6) {
+                val angleOuter = baseRotation + corner * (TAU / 6f)
+                val angleInner = innerRotation + corner * (TAU / 6f)
+                ribs.moveTo(
+                    cluster.x + fcos(angleOuter) * cluster.radiusNow,
+                    cluster.y + fsin(angleOuter) * cluster.radiusNow
+                )
+                ribs.lineTo(
+                    cluster.x + fcos(angleInner) * innerRadius,
+                    cluster.y + fsin(angleInner) * innerRadius
+                )
+            }
+            scope.drawPath(
+                path = ribs,
+                color = secondary.atAlpha(edgeAlpha * (0.42f + cluster.open * 0.55f)),
+                style = Stroke(width = 1f * k)
+            )
+
+            // Центр кластера: маленькое ядро, тоже растёт при касании.
+            scope.drawCircle(
+                color = accent.atAlpha(edgeAlpha * 0.9f),
+                radius = (2.2f + cluster.open * 3.4f) * k,
+                center = Offset(cluster.x, cluster.y)
+            )
+
+            // Подсветка кластера, стянутого к пальцу.
+            if (cluster.open > 0.02f) {
+                scope.drawGlowDot(
+                    x = cluster.x,
+                    y = cluster.y,
+                    radius = cluster.radiusNow * (1.5f + cluster.open),
+                    color = accent,
+                    alpha = cluster.open * 0.30f
+                )
+            }
+        }
+    }
+}
+
+/* ==========================================================================
+   LIQUID_WATER — «Жидкая гладь»: волновое уравнение на сетке высот
+   --------------------------------------------------------------------------
+   Никаких проволочных колец: это настоящая 2D-симуляция поверхности воды
+   на сетке cols × rows. В каждом кадре два FloatArray-буфера (prev, curr)
+   обмениваются данными по классическому волновому уравнению:
+       curr[i] = (prev[i-1] + prev[i+1] + prev[i-cols] + prev[i+cols]) / 2 - curr[i]
+   с затуханием 0.982f. Память выделяется один раз в resize: в кадре ни
+   одной аллокации.
+
+   Рендер — не линии и не кольца, а свет: по градиенту высоты (nx, ny) в
+   каждой ячейке рисуется мягкая световая точка. Гребни волн собирают блик
+   от виртуального источника, лучи которого связаны с наклоном телефона:
+   наклоняешь телефон — источники света «переезжают», и зыбь переливается.
+   Каустики — пересечения гребней двух соседних полос — дают яркие точки.
+
+   Ввод: наклон — постоянная зыбь, встряска — всплеск по всей поверхности,
+   палец — расходящиеся круги от точки касания.
+   ========================================================================== */
+
+private class LiquidWaterEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+
+    private companion object {
+        const val COLS = 34
+        const val ROWS = 68
+        const val DAMPING = 0.982f
+        /** Сколько уровней яркости: 5 batched-путей вместо тысяч drawCircle. */
+        const val LEVELS = 5
+        /** Сколько энергии даёт нажатие пальца в ячейке. */
+        const val TOUCH_IMPULSE = 2.6f
+        /** Встряска разливает всплеск по всей сетке. */
+        const val SHAKE_IMPULSE = 1.4f
+    }
+
+    private var prev = FloatArray(COLS * ROWS)
+    private var curr = FloatArray(COLS * ROWS)
+    private var next = FloatArray(COLS * ROWS)
+
+    private var width = 0f
+    private var height = 0f
+    private var k = 1f
+
+    /** Накопленная тряска, чтобы всплеск от встряски не повторялся каждый кадр. */
+    private var lastImpulse = 0f
+
+    /** Точка, к которой привязан виртуальный источник света (от наклона). */
+    private var lightX = 0.5f
+    private var lightY = 0.35f
+
+    override fun resize(width: Float, height: Float) {
+        if (width <= 0f || height <= 0f) return
+        this.width = width
+        this.height = height
+        k = width / DEMO_BASE_WIDTH
+        // Буферы не обнуляем при простом изменении размера: волны живут.
+        if (prev.size != COLS * ROWS) {
+            prev = FloatArray(COLS * ROWS)
+            curr = FloatArray(COLS * ROWS)
+            next = FloatArray(COLS * ROWS)
+        }
+    }
+
+    /** Всплеск в точке сетки (cx, cy) с радиусом в ячейках. */
+    private fun splash(cx: Int, cy: Int, impulse: Float, radiusCells: Int) {
+        val radiusSq = radiusCells * radiusCells
+        for (dy in -radiusCells..radiusCells) {
+            val gy = cy + dy
+            if (gy < 1 || gy >= ROWS - 1) continue
+            for (dx in -radiusCells..radiusCells) {
+                val gx = cx + dx
+                if (gx < 1 || gx >= COLS - 1) continue
+                val distSq = dx * dx + dy * dy
+                if (distSq > radiusSq) continue
+                val falloff = 1f - fhypot(dx.toFloat(), dy.toFloat()) / radiusCells
+                curr[gy * COLS + gx] = impulse * falloff * falloff
+            }
+        }
+    }
+
+    override fun update(motion: BackgroundMotion) {
+        if (width <= 0f || height <= 0f) return
+        val ff = motion.frameFactor
+        if (ff <= 0f) return
+
+        // 1. Постоянная зыбь от наклона: сдвиг фазы по краям сетки.
+        val tiltPushX = motion.tiltX * 0.22f * ff
+        val tiltPushY = motion.tiltY * 0.22f * ff
+        if (abs(tiltPushX) > 0.01f || abs(tiltPushY) > 0.01f) {
+            val edgeX = (colsMiddle() + tiltPushX * 8f).toInt().coerceIn(2, COLS - 3)
+            val edgeY = (rowsMiddle() + tiltPushY * 8f).toInt().coerceIn(2, ROWS - 3)
+            prev[edgeY * COLS + edgeX] += 0.35f
+        }
+
+        // 2. Касание пальцем: расходящиеся круги от точки касания.
+        if (motion.hasTouch) {
+            val cx = (motion.touchX / width * (COLS - 1)).toInt().coerceIn(1, COLS - 2)
+            val cy = (motion.touchY / height * (ROWS - 1)).toInt().coerceIn(1, ROWS - 2)
+            splash(cx, cy, TOUCH_IMPULSE, 3)
+        }
+
+        // 3. Встряска: один всплеск на событие, а не каждый кадр.
+        if (motion.impulse > 0.4f && motion.impulse > lastImpulse + 0.2f) {
+            splash(COLS / 2, ROWS / 2, SHAKE_IMPULSE, 7)
+        }
+        lastImpulse = motion.impulse
+
+        // 4. Волновое уравнение по всей сетке, без аллокаций.
+        val cols = COLS
+        val rows = ROWS
+        for (y in 1 until rows - 1) {
+            val rowOffset = y * cols
+            for (x in 1 until cols - 1) {
+                val i = rowOffset + x
+                val neighbours = prev[i - 1] + prev[i + 1] + prev[i - cols] + prev[i + cols]
+                var value = neighbours * 0.5f - curr[i]
+                value *= DAMPING
+                next[i] = value
+            }
+        }
+        // Края гасим: вода не «выплёскивается» за сетку.
+        for (x in 0 until cols) {
+            next[x] = 0f
+            next[(rows - 1) * cols + x] = 0f
+        }
+        for (y in 0 until rows) {
+            next[y * cols] = 0f
+            next[y * cols + cols - 1] = 0f
+        }
+        // Тройная ротация буферов: curr → prev, next → curr, prev → next.
+        val recycled = prev
+        prev = curr
+        curr = next
+        next = recycled
+
+        // 5. Позиция виртуального источника света следует за наклоном.
+        lightX += ((0.5f + motion.tiltX * 0.42f) - lightX) * 0.06f
+        lightY += ((0.34f + motion.tiltY * 0.30f) - lightY) * 0.06f
+    }
+
+    private fun colsMiddle(): Float = COLS / 2f
+
+    private fun rowsMiddle(): Float = ROWS / 2f
+
+    override fun draw(scope: DrawScope) {
+        if (width <= 0f || height <= 0f) return
+        val accent = ArenaDesign.Accent
+        val secondary = ArenaDesign.AccentSecondary
+        val cellW = width / (COLS - 1)
+        val cellH = height / (ROWS - 1)
+        // Радиус светящейся ячейки больше шага сетки: соседние пятна
+        // перекрываются и дают сплошную поверхность без «пикселей».
+        val dotRadius = (cellW.coerceAtLeast(cellH) * 1.65f).coerceAtLeast(2f)
+        val lightPx = lightX * width
+        val lightPy = lightY * height
+
+        // ВАЖНО: 2112 ячеек × drawCircle в кадр — это 6300+ вызовов и
+        // гарантированный просад FPS. Поэтому яркость квантуется в 5
+        // уровней, и каждый уровень рисуется ОДНИМ путём из овалов.
+        // Итого 5 drawPath на кадр вместо тысяч drawCircle.
+        val lightPaths = Array(LEVELS) { Path() }
+        val shadowPath = Path()
+
+        for (y in 1 until ROWS - 1) {
+            val py = y * cellH
+            for (x in 1 until COLS - 1) {
+                val i = y * COLS + x
+                val heightHere = curr[i]
+                // Градиент высоты — это наклон поверхности в точке.
+                val nx = curr[i + 1] - curr[i - 1]
+                val ny = curr[i + COLS] - curr[i - COLS]
+
+                val px = x * cellW
+                // Вектор от ячейки к виртуальному источнику света.
+                val toLightX = lightPx - px
+                val toLightY = lightPy - py
+                val toLightLen = fhypot(toLightX, toLightY).coerceAtLeast(1f)
+                // Блик: нормаль поверхности смотрит на источник.
+                val facing = nx * (toLightX / toLightLen) +
+                    ny * (toLightY / toLightLen)
+                val specular = facing * 1.9f + heightHere * 0.55f
+
+                if (specular > 0.02f) {
+                    val level = ((specular / 0.34f).coerceIn(0f, 1f) * (LEVELS - 1))
+                        .toInt()
+                    val path = lightPaths[level]
+                    path.moveTo(px - dotRadius, py)
+                    path.addOval(
+                        Rect(px - dotRadius, py - dotRadius, px + dotRadius, py + dotRadius)
+                    )
+                }
+                // Глубинная тень: впадины между гребнями темнеют. Одна
+                // полупрозрачная заливка на все впадины — батчем, без
+                // градаций: тень и должна быть мягкой и однородной.
+                if (heightHere < -0.05f) {
+                    shadowPath.moveTo(px - dotRadius, py)
+                    shadowPath.addOval(
+                        Rect(px - dotRadius, py - dotRadius, px + dotRadius, py + dotRadius)
+                    )
+                }
+            }
+        }
+
+        // Тень рисуется первой: она «давит» впадины под светом.
+        scope.drawPath(
+            path = shadowPath,
+            color = Color.Black.atAlpha(0.055f)
+        )
+        // Светлые гребни: чем выше уровень, тем ярче и чуть теплее.
+        for (level in 0 until LEVELS) {
+            scope.drawPath(
+                path = lightPaths[level],
+                color = accent.atAlpha(0.045f + level * 0.030f)
+            )
+        }
+        // Каустики: самые яркие гребни получают вторичный цвет.
+        scope.drawPath(
+            path = lightPaths[LEVELS - 1],
+            color = secondary.atAlpha(0.055f)
+        )
+
+        // Финальная вуаль: спокойная гладь держит общий тон поверхности.
+        scope.drawRect(color = accent.atAlpha(0.012f))
+    }
+}
+/* ==========================================================================
+   QUANTUM_GRID — «Квантовая решётка»: изометрическая 3D-матрица узлов
+   --------------------------------------------------------------------------
+   Матрица квантовых узлов расположена на горизонтальной плоскости и
+   проецируется на экран изометрической проекцией:
+       screenX = cx + (gx - gy) * isoX * cos(viewAngle)
+       screenY = cy + (gx + gy) * isoY * sin(viewAngle) - z
+   где z — волна высоты z(x, y, t), бегущая по решётке интерференционными
+   полосами. Угол обзора viewAngle медленно дышит и сдвигается от наклона
+   телефона: наклоняешь — смотришь на решётку под другим углом.
+
+   Палец создаёт глубокую гравитационную воронку: узлы в радиусе влияния
+   проваливаются вниз по закону 1/(1 + r²), связи вытягиваются к центру,
+   а у самого дна горит акцентное ядро. Это не отталкивание, а именно
+   прогиб поля — узлы проваливаются и подсвечиваются.
+   ========================================================================== */
+
+private class QuantumGridEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+
+    private companion object {
+        /** Размер матрицы: 11 × 15 узлов — достаточно для объёма. */
+        const val GRID_X = 11
+        const val GRID_Y = 15
+        /** Базовая амплитуда волны высоты, в «демо-пространстве». */
+        const val WAVE_AMP = 26f
+        /** Глубина воронки под пальцем. */
+        const val WELL_DEPTH = 110f
     }
 
     private var width = 0f
     private var height = 0f
     private var k = 1f
+
+    /** Угол обзора: медленно дышит и сдвигается наклоном. */
+    private var viewAngle = 0f
+
+    /** Экранные координаты и глубина каждого узла — заполняются в update(). */
+    private var nodeX = FloatArray(GRID_X * GRID_Y)
+    private var nodeY = FloatArray(GRID_X * GRID_Y)
+    private var nodeZ = FloatArray(GRID_X * GRID_Y)
+    private var nodeDip = FloatArray(GRID_X * GRID_Y)
 
     override fun resize(width: Float, height: Float) {
         if (width <= 0f || height <= 0f) return
@@ -1023,625 +1773,409 @@ private class TopoEngine(private val motion: BackgroundMotion) : BackgroundEngin
         k = width / DEMO_BASE_WIDTH
     }
 
-    override fun update(motion: BackgroundMotion) = Unit
+    /** Волна высоты решётки: две интерференционные полосы + время. */
+    private fun wave(x: Int, y: Int, t: Float): Float {
+        val fx = x - GRID_X / 2f
+        val fy = y - GRID_Y / 2f
+        val radial = fhypot(fx, fy)
+        return fsin(radial * 0.85f - t * 1.6f) * 0.62f +
+            fsin(fx * 0.55f + fy * 0.35f + t * 0.9f) * 0.38f
+    }
 
-    /** Высота рельефа в точке (x, y) — медленное дыхание трёх волн. */
-    private fun contourY(baseY: Float, x: Float, index: Int): Float {
+    override fun update(motion: BackgroundMotion) {
+        if (width <= 0f || height <= 0f) return
         val t = motion.time
-        var y = baseY +
-            fsin(x / k * 0.014f + t * 0.6f + index * 0.35f) * 26f * k +
-            fsin(x / k * 0.033f - t * 0.4f + index * 0.2f) * 12f * k +
-            fsin(x / k * 0.006f + t * 0.15f + index * 0.7f) * 34f * k +
-            motion.tiltY * 26f * k
-        if (motion.hasTouch) {
-            val dx = x - motion.touchX
-            val sigmaX = 90f * k
-            val gauss = fexp(-(dx * dx) / (2f * sigmaX * sigmaX))
-            val dy = (y - motion.touchY) / (220f * k)
-            y -= gauss * 34f * k * fexp(-(dy * dy))
+        // Угол обзора: базовый изометрия ~35°, качается наклоном на ±0.35 рад.
+        val targetAngle = 0.62f + motion.tiltY * 0.35f + fsin(t * 0.12f) * 0.06f
+        viewAngle += (targetAngle - viewAngle) * (0.08f * motion.frameFactor).coerceIn(0f, 1f)
+
+        val cosA = fcos(viewAngle)
+        val sinA = fsin(viewAngle)
+        // Размер шага решётки: вписываем матрицу в экран.
+        val spanX = width / (GRID_X + GRID_Y) * 1.95f
+        val spanY = spanX * 0.52f
+        val centerX = width / 2f
+        val centerY = height * 0.52f
+
+        // Гравитационная воронка под пальцем, в координатах экрана.
+        val touchX = motion.touchX
+        val touchY = motion.touchY
+        val hasTouch = motion.hasTouch
+        val wellRadius = 150f * k
+
+        for (gy in 0 until GRID_Y) {
+            for (gx in 0 until GRID_X) {
+                val i = gy * GRID_X + gx
+                val fx = gx - GRID_X / 2f
+                val fy = gy - GRID_Y / 2f
+                // Изометрическая проекция плоскости.
+                var sx = centerX + (fx - fy) * spanX * cosA
+                var sy = centerY + (fx + fy) * spanY * sinA
+
+                val waveValue = wave(gx, gy, t)
+                var z = waveValue * WAVE_AMP * k
+                var dip = 0f
+
+                if (hasTouch) {
+                    val dx = sx - touchX
+                    val dy = sy - touchY
+                    val d = fhypot(dx, dy)
+                    if (d < wellRadius) {
+                        // Воронка: 1/(1 + r²) — резкое дно и плавные края.
+                        val normalized = d / wellRadius
+                        val well = 1f / (1f + normalized * normalized * 6f)
+                        dip = well
+                        z -= well * WELL_DEPTH * k
+                        // Узлы чуть втягиваются к центру воронки.
+                        sx += (touchX - sx) * well * 0.10f
+                        sy += (touchY - sy) * well * 0.10f
+                    }
+                }
+
+                nodeX[i] = sx
+                nodeY[i] = sy - z
+                nodeZ[i] = z
+                nodeDip[i] = dip
+            }
         }
-        y += fsin(t * 0.3f + index * 6.28f) * 6f * k
-        return y
     }
 
     override fun draw(scope: DrawScope) {
         if (width <= 0f || height <= 0f) return
         val accent = ArenaDesign.Accent
         val secondary = ArenaDesign.AccentSecondary
-        val step = STEP_PX * k
-        for (i in 0 until LINES) {
-            val position = i / (LINES - 1).toFloat()
-            val baseY = position * (height + 80f * k) - 40f * k
-            val bell = fsin(position * 3.1415927f)
-            val alpha = 0.18f + 0.36f * bell
-            val color = if (position > 0.55f) secondary else accent
-            val path = Path()
-            var x = -10f * k
-            var first = true
-            while (x <= width + 10f * k) {
-                val y = contourY(baseY, x, i)
-                if (first) {
-                    path.moveTo(x, y)
-                    first = false
-                } else {
-                    path.lineTo(x, y)
-                }
-                x += step
-            }
-            scope.drawPath(
-                path = path,
-                color = color.atAlpha(alpha),
-                style = Stroke(width = 1f * k)
-            )
-        }
 
-        // Вертикальные нити координатной сетки — техно-фактура, один путь.
-        val grid = Path()
-        var gx = 0f
-        while (gx <= width) {
-            grid.moveTo(gx, 0f)
-            grid.lineTo(gx, height)
-            gx += GRID_PX * k
+        // Соединительные линии матрицы: горизонтальные и вертикальные.
+        val links = Path()
+        for (gy in 0 until GRID_Y) {
+            for (gx in 0 until GRID_X) {
+                val i = gy * GRID_X + gx
+                if (gx < GRID_X - 1) {
+                    val j = i + 1
+                    links.moveTo(nodeX[i], nodeY[i])
+                    links.lineTo(nodeX[j], nodeY[j])
+                }
+                if (gy < GRID_Y - 1) {
+                    val j = i + GRID_X
+                    links.moveTo(nodeX[i], nodeY[i])
+                    links.lineTo(nodeX[j], nodeY[j])
+                }
+            }
         }
         scope.drawPath(
-            path = grid,
-            color = accent.atAlpha(0.085f),
+            path = links,
+            color = accent.atAlpha(0.20f),
             style = Stroke(width = 1f * k)
         )
 
+        // Узлы: размер зависит от глубины (дальние мельче) и от прогиба.
+        for (gy in 0 until GRID_Y) {
+            for (gx in 0 until GRID_X) {
+                val i = gy * GRID_X + gx
+                val depthFactor = (nodeZ[i] / (WAVE_AMP * k)).coerceIn(-1f, 1f)
+                val radius = (1.8f + depthFactor * 0.6f + nodeDip[i] * 2.4f) * k
+                val alpha = (0.42f + nodeDip[i] * 0.5f).coerceIn(0f, 0.95f)
+                scope.drawCircle(
+                    color = accent.atAlpha(alpha),
+                    radius = radius.coerceAtLeast(0.8f * k),
+                    center = Offset(nodeX[i], nodeY[i])
+                )
+                // Узлы на гребне вспыхивают вторичным цветом.
+                if (depthFactor > 0.55f) {
+                    scope.drawCircle(
+                        color = secondary.atAlpha((depthFactor - 0.55f) * 0.9f),
+                        radius = radius * 0.55f,
+                        center = Offset(nodeX[i], nodeY[i])
+                    )
+                }
+            }
+        }
+
+        // Дно воронки: яркое акцентное ядро с мягким ореолом.
         if (motion.hasTouch) {
             scope.drawGlowDot(
                 x = motion.touchX,
                 y = motion.touchY,
-                radius = 34f * k,
+                radius = 90f * k,
                 color = accent,
-                alpha = 0.16f
-            )
-        }
-    }
-}
-
-/* ==========================================================================
-   4 · NEURAL — «Нейросеть»: гексагональная решётка с электрическими импульсами
-   ========================================================================== */
-
-private class NeuralEngine(private val motion: BackgroundMotion) : BackgroundEngine {
-
-    private companion object {
-        /** Шаг решётки в «демо-пространстве» прототипа. */
-        const val STEP = 62f
-        const val PULSE_LIMIT = 40
-    }
-
-    private class Node(val ox: Float, val oy: Float, val ph: Float) {
-        var x = ox
-        var y = oy
-    }
-
-    private class Pulse(var edge: Int, var progress: Float, val speed: Float)
-
-    private val nodes = ArrayList<Node>(160)
-    private val edges = ArrayList<IntArray>(320)
-    private val pulses = ArrayList<Pulse>(PULSE_LIMIT)
-    private val random = Random(0x4EE0A1CE)
-    private var width = 0f
-    private var height = 0f
-    private var k = 1f
-
-    override fun resize(width: Float, height: Float) {
-        if (width <= 0f || height <= 0f) return
-        if (nodes.isNotEmpty() &&
-            abs(width - this.width) < 1f && abs(height - this.height) < 1f
-        ) return
-        this.width = width
-        this.height = height
-        k = width / DEMO_BASE_WIDTH
-        nodes.clear()
-        edges.clear()
-        pulses.clear()
-        val step = STEP * k
-        val rowHeight = step * 0.87f
-        // Колонки и ряды нумеруем сами: индексы рёбер считаются по (row, col),
-        // а не по округлённым координатам — никаких коллизий и лишних хешей.
-        val gridIndex = HashMap<Int, Int>(512)
-        var row = 0
-        var y = -rowHeight
-        while (y < height + rowHeight) {
-            val offset = (row % 2) * step / 2f
-            var col = 0
-            var x = -step
-            while (x < width + step) {
-                gridIndex[row * 1000 + col] = nodes.size
-                nodes.add(
-                    Node(
-                        ox = x + offset,
-                        oy = y,
-                        ph = random.nextFloat() * TAU
-                    )
-                )
-                x += step
-                col++
-            }
-            y += rowHeight
-            row++
-        }
-        // Соседи в гекс-решётке: вправо, вниз, вниз-вправо, вниз-влево.
-        val dirs = intArrayOf(
-            1, 0,
-            0, 1,
-            1, 1,
-            -1, 1
-        )
-        var d = 0
-        while (d < dirs.size) {
-            val dRow = dirs[d]
-            val dCol = dirs[d + 1]
-            for (i in nodes.indices) {
-                val rowOfNode = i / 1000
-                val colOfNode = i % 1000
-                val j = gridIndex[(rowOfNode + dRow) * 1000 + (colOfNode + dCol)]
-                if (j != null && j > i) {
-                    edges.add(intArrayOf(i, j))
-                }
-            }
-            d += 2
-        }
-    }
-
-    override fun update(motion: BackgroundMotion) {
-        if (width <= 0f || height <= 0f || nodes.isEmpty()) return
-        val t = motion.time
-        val tx = motion.touchX
-        val ty = motion.touchY
-        val hasTouch = motion.hasTouch
-        val reach = 150f * k
-        for (n in nodes) {
-            var pullX = motion.tiltX * 7f * k * ((n.ox - width / 2f) / width) +
-                fsin(t * 0.4f + n.ph) * 1.6f - 1.6f
-            var pullY = motion.tiltY * 7f * k * ((n.oy - height / 2f) / height) +
-                fcos(t * 0.35f + n.ph) * 1.6f - 1.6f
-            if (hasTouch) {
-                val d = fhypot(n.ox - tx, n.oy - ty)
-                if (d < reach) {
-                    val force = (1f - d / reach) * 9f * k
-                    pullX += ((tx - n.ox) / (d + 0.01f)) * force
-                    pullY += ((ty - n.oy) / (d + 0.01f)) * force
-                }
-            }
-            n.x = n.ox + pullX
-            n.y = n.oy + pullY
-        }
-
-        // Импульсы: рождаются случайно, на развилке узел выбирает новую связь.
-        val spawn = 0.05f + motion.impulse * 0.22f
-        if (random.nextFloat() < spawn && edges.isNotEmpty()) {
-            pulses.add(
-                Pulse(
-                    edge = (random.nextFloat() * edges.size).toInt()
-                        .coerceIn(0, edges.size - 1),
-                    progress = 0f,
-                    speed = 0.9f + random.nextFloat() * 0.8f
-                )
-            )
-        }
-        val dt = motion.dt
-        var index = pulses.size - 1
-        while (index >= 0) {
-            val pulse = pulses[index]
-            pulse.progress += dt * pulse.speed
-            if (pulse.progress >= 1f) {
-                val edge = edges[pulse.edge]
-                val node = edge[1]
-                var moved = false
-                if (random.nextFloat() < 0.65f) {
-                    // Из развилки вперёд — по любой связи этого узла.
-                    var best = -1
-                    for (e in edges.indices) {
-                        if (edges[e][0] == node || edges[e][1] == node) {
-                            if (random.nextInt(4) == 0) {
-                                best = e
-                                break
-                            }
-                        }
-                    }
-                    if (best >= 0) {
-                        pulse.edge = best
-                        pulse.progress = 0f
-                        moved = true
-                    }
-                }
-                if (moved) {
-                    index--
-                    continue
-                }
-                pulses.removeAt(index)
-            }
-            index--
-        }
-        while (pulses.size > PULSE_LIMIT) {
-            pulses.removeAt(0)
-        }
-    }
-
-    override fun draw(scope: DrawScope) {
-        if (width <= 0f || height <= 0f || nodes.isEmpty()) return
-        val accent = ArenaDesign.Accent
-        val secondary = ArenaDesign.AccentSecondary
-        val t = motion.time
-        val tx = motion.touchX
-        val ty = motion.touchY
-        val hasTouch = motion.hasTouch
-        val near = 110f * k
-        val nodeStroke = 1f * k
-
-        // Все «обычные» связи — один путь; связи у пальца — вторым, ярче.
-        val links = Path()
-        val linksNear = Path()
-        for (edge in edges) {
-            val a = nodes[edge[0]]
-            val b = nodes[edge[1]]
-            if (hasTouch) {
-                val midX = (a.x + b.x) / 2f
-                val midY = (a.y + b.y) / 2f
-                val path = if (fhypot(midX - tx, midY - ty) < near) linksNear else links
-                path.moveTo(a.x, a.y)
-                path.lineTo(b.x, b.y)
-            } else {
-                links.moveTo(a.x, a.y)
-                links.lineTo(b.x, b.y)
-            }
-        }
-        scope.drawPath(links, accent.atAlpha(0.19f), style = Stroke(nodeStroke))
-        if (hasTouch) {
-            scope.drawPath(linksNear, accent.atAlpha(0.42f), style = Stroke(nodeStroke))
-        }
-
-        // Узлы — окружности, сгруппированные в один путь.
-        val nodePath = Path()
-        val nodeNear = Path()
-        for (n in nodes) {
-            val brightness = abs(fsin(t * 0.8f + n.ph))
-            val radius = (1.2f + 0.9f * brightness) * k
-            val target = if (hasTouch && fhypot(n.x - tx, n.y - ty) < 130f * k) {
-                nodeNear
-            } else {
-                nodePath
-            }
-            target.moveTo(n.x + radius, n.y)
-            target.addOval(
-                Rect(n.x - radius, n.y - radius, n.x + radius, n.y + radius)
-            )
-        }
-        scope.drawPath(nodePath, accent.atAlpha(0.62f))
-        if (hasTouch) {
-            scope.drawPath(nodeNear, secondary.atAlpha(0.85f))
-        }
-
-        // Импульсы: точка бежит по связи от узла к узлу.
-        for (pulse in pulses) {
-            val edge = edges.getOrNull(pulse.edge) ?: continue
-            val a = nodes[edge[0]]
-            val b = nodes[edge[1]]
-            val px = a.x + (b.x - a.x) * pulse.progress
-            val py = a.y + (b.y - a.y) * pulse.progress
-            val tailX = px - (b.x - a.x) * 0.06f
-            val tailY = py - (b.y - a.y) * 0.06f
-            scope.drawLine(
-                color = secondary.atAlpha(0.75f),
-                start = Offset(tailX, tailY),
-                end = Offset(px, py),
-                strokeWidth = 1.5f * k
+                alpha = 0.22f
             )
             scope.drawCircle(
-                color = accent.atAlpha(0.95f),
-                radius = 1.9f * k,
-                center = Offset(px, py)
+                color = secondary.atAlpha(0.55f),
+                radius = 3.2f * k,
+                center = Offset(motion.touchX, motion.touchY)
             )
         }
     }
 }
 
 /* ==========================================================================
-   5 · MAGNETIC — «Интерференция»: кольца трёх источников и магнитные стрелки
+   FERROFLUID — «Феррофлюид»: вязкие капли с поверхностным натяжением
+   --------------------------------------------------------------------------
+   Восемь органических капель-мембран. Каждая — замкнутый Path из 28 точек
+   по полярному углу: радиус в угле θ = base + Σ гармоник sin(kθ + φ + t),
+   поэтому контур живой, но не рваный. Поверхностное натяжение считается
+   упруго: гармоники затухают, когда капля спокойна, и разгоняются при
+   встряске.
+
+   Наклон — «магнитное поле»: капли сближаются друг с другом и сплющиваются
+   вдоль оси наклона. Палец — полюс настоящего магнита: ближайшие капли
+   вытягиваются в его сторону характерными шипами (радиус по направлению
+   к пальцу растёт по гауссу), а к самому пальцу тянутся энергетические
+   мостики — тонкие светящиеся линии от капли до точки касания.
+
+   Световой ободок по контуру делает каплю объёмной: сверху блик ярче,
+   снизу — тень, как у настоящей ферромагнитной жидкости на свету.
    ========================================================================== */
 
-private class MagneticEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+private class FerrofluidEngine(private val motion: BackgroundMotion) : BackgroundEngine {
 
     private companion object {
-        const val COLS = 11
-        const val ROWS = 22
+        const val DROPS = 8
+        /** Точек на контур: 24–32 по ТЗ. */
+        const val POINTS = 28
+        const val TOUCH_REACH = 240f
+        /** Длина спика в сторону пальца, в долях радиуса. */
+        const val SPIKE_LENGTH = 0.85f
     }
 
-    private class Source(val x: Float, val y: Float, val w: Float)
-
-    private val sources = ArrayList<Source>(3)
-    private var width = 0f
-    private var height = 0f
-    private var k = 1f
-
-    override fun resize(width: Float, height: Float) {
-        if (width <= 0f || height <= 0f) return
-        this.width = width
-        this.height = height
-        k = width / DEMO_BASE_WIDTH
-        sources.clear()
-        sources.add(Source(width * 0.2f, height * 0.25f, 1.0f))
-        sources.add(Source(width * 0.85f, height * 0.55f, -0.8f))
-        sources.add(Source(width * 0.35f, height * 0.85f, 0.7f))
-    }
-
-    override fun update(motion: BackgroundMotion) = Unit
-
-    override fun draw(scope: DrawScope) {
-        if (width <= 0f || height <= 0f) return
-        val accent = ArenaDesign.Accent
-        val secondary = ArenaDesign.AccentSecondary
-        val t = motion.time
-        val maxRadius = 560f * k
-
-        // Интерференционные кольца источников — аддитивно.
-        for (s in sources.indices) {
-            val src = sources[s]
-            val cx = src.x + fsin(t * 0.25f + s) * 30f * k + motion.tiltX * 26f * k
-            val cy = src.y + fcos(t * 0.2f + s * 2f) * 36f * k + motion.tiltY * 26f * k
-            for (ring in 0 until 9) {
-                var radius = (t * 42f * src.w * k + ring * 62f * k) % maxRadius
-                if (radius < 0f) radius += maxRadius
-                val alpha = (1f - radius / maxRadius) * 0.34f
-                scope.drawCircle(
-                    color = (if (s % 2 == 1) secondary else accent).atAlpha(alpha),
-                    radius = radius,
-                    center = Offset(cx, cy),
-                    style = Stroke(width = 1f * k),
-                    blendMode = BlendMode.Plus
-                )
-            }
-        }
-
-        // Поле «магнитных стрелок»: разреженная сетка, все штрихи одним путём.
-        val arrows = Path()
-        val cellW = width / COLS
-        val cellH = height / ROWS
-        val hasTouch = motion.hasTouch
-        for (i in 0 until COLS) {
-            for (j in 0 until ROWS) {
-                val x = (i + 0.5f) * cellW
-                val y = (j + 0.5f) * cellH
-                var vx = fsin(y / k * 0.02f + t * 0.3f) * 0.6f
-                var vy = fcos(x / k * 0.02f - t * 0.25f) * 0.6f
-                if (hasTouch) {
-                    val dx = x - motion.touchX
-                    val dy = y - motion.touchY
-                    val d = fhypot(dx, dy).coerceAtLeast(1f)
-                    val force = fexp(-d / (150f * k)) * 2.4f
-                    vx += (dx / d) * force
-                    vy += (dy / d) * force
-                }
-                val angle = atan2(vy, vx)
-                val length = (3.2f + minOf(2.2f, fhypot(vx, vy))) * k
-                val cosA = fcos(angle) * length
-                val sinA = fsin(angle) * length
-                arrows.moveTo(x - cosA, y - sinA)
-                arrows.lineTo(x + cosA, y + sinA)
-            }
-        }
-        scope.drawPath(
-            path = arrows,
-            color = accent.atAlpha(0.46f),
-            style = Stroke(width = 1f * k)
-        )
-
-        // «Ударная волна» касания: расходящееся кольцо.
-        if (hasTouch) {
-            val radius = 24f * k
-            scope.drawGlowDot(motion.touchX, motion.touchY, radius * 2.4f, secondary, 0.22f)
-            scope.drawCircle(
-                color = secondary.atAlpha(0.35f),
-                radius = radius,
-                center = Offset(motion.touchX, motion.touchY),
-                style = Stroke(width = 2f * k)
-            )
-        }
-    }
-}
-
-/* ==========================================================================
-   6 · PRISM — «Призма»: геометрические шарды трёх глубин с параллаксом
-   ========================================================================== */
-
-private class PrismEngine(private val motion: BackgroundMotion) : BackgroundEngine {
-
-    private companion object {
-        const val SHARDS = 46
-    }
-
-    private class Shard(
+    private class Drop(
         var x: Float,
         var y: Float,
-        val w: Float,
-        val h: Float,
-        val depth: Float,
-        val speed: Float,
-        val rot: Float,
-        val hue: Float
+        val radius: Float,
+        val seed: Float,
+        val driftPhase: Float,
+        val layer: Float
     ) {
         var vx = 0f
         var vy = 0f
+
+        /** Насколько капля вытянута к пальцу: 0..1. */
+        var spike = 0f
+
+        /** Накопленная «встряска» для поверхностных волн. */
+        var agitation = 0f
     }
 
-    private val shards = ArrayList<Shard>(SHARDS)
-    private val random = Random(0x9A15EED)
+    /** Капли по слоям, отсортированные один раз: кадр без аллокаций. */
+    private var drawOrder: List<Drop> = emptyList()
 
+    private val drops = ArrayList<Drop>(DROPS)
+    private val random = Random(0xFE77041D)
     private var width = 0f
     private var height = 0f
     private var k = 1f
 
     override fun resize(width: Float, height: Float) {
         if (width <= 0f || height <= 0f) return
-        if (shards.isNotEmpty() &&
+        if (drops.isNotEmpty() &&
             abs(width - this.width) < 1f && abs(height - this.height) < 1f
         ) return
         this.width = width
         this.height = height
         k = width / DEMO_BASE_WIDTH
-        if (shards.isEmpty()) {
-            repeat(SHARDS) {
-                shards.add(
-                    Shard(
-                        x = random.nextFloat() * width,
-                        y = random.nextFloat() * height,
-                        w = (26f + random.nextFloat() * 48f) * k,
-                        h = (4f + random.nextFloat() * 8f) * k,
-                        depth = 0.25f + random.nextFloat() * 0.75f,
-                        speed = 14f + random.nextFloat() * 32f,
-                        rot = -0.5f + random.nextFloat(),
-                        hue = random.nextFloat()
+        if (drops.isEmpty()) {
+            repeat(DROPS) { index ->
+                val layer = 0.35f + (index % 3) * 0.3f
+                drops.add(
+                    Drop(
+                        x = (0.12f + random.nextFloat() * 0.76f) * width,
+                        y = (0.12f + random.nextFloat() * 0.76f) * height,
+                        radius = (34f + random.nextFloat() * 30f) * layer * k,
+                        seed = random.nextFloat() * TAU,
+                        driftPhase = random.nextFloat() * TAU,
+                        layer = layer
                     )
                 )
             }
+        } else {
+            for (drop in drops) {
+                drop.x = drop.x.coerceIn(0f, width)
+                drop.y = drop.y.coerceIn(0f, height)
+            }
         }
+        drawOrder = drops.sortedBy { it.layer }
     }
 
     override fun update(motion: BackgroundMotion) {
-        if (width <= 0f || height <= 0f || shards.isEmpty()) return
+        if (width <= 0f || height <= 0f || drops.isEmpty()) return
         val ff = motion.frameFactor
         if (ff <= 0f) return
         val t = motion.time
-        // Затухание «на кадр при 60 Гц», пересчитанное на длину этого кадра.
-        val damping = (1f - 0.06f * ff).coerceIn(0.55f, 1f)
-        for (s in shards) {
-            // Вертикальный поток: пиксели/сек демо-пространства × k.
-            s.y += s.speed * s.depth * 2.2f * k * motion.dt
-            // Боковое покачивание и наклон — пиксели/кадр при 60 Гц.
-            s.x += (fsin(t * 0.6f + s.rot * 8f) * 0.35f +
-                motion.tiltX * 0.8f * s.depth) * k * ff
+        val reach = TOUCH_REACH * k
+
+        for (drop in drops) {
+            // Вязкий дрейф: медленная синусоида плюс течение от наклона.
+            var forceX = fsin(t * 0.16f + drop.driftPhase) * 3.2f * k * ff
+            var forceY = fcos(t * 0.13f + drop.driftPhase * 1.7f) * 3.0f * k * ff
+            forceX += motion.tiltX * 0.85f * drop.layer * k * ff
+            forceY += motion.tiltY * 0.85f * drop.layer * k * ff
+
+            // Капли сближаются: поверхностное натяжение тянет к общему центру.
+            val centerPullX = (width / 2f - drop.x) * 0.0009f
+            val centerPullY = (height / 2f - drop.y) * 0.0009f
+            forceX += centerPullX * k * ff
+            forceY += centerPullY * k * ff
+
+            // Встряска разгоняет поверхностные волны и подбрасывает капли.
+            if (motion.impulse > 0.2f) {
+                drop.agitation = (drop.agitation + motion.impulse * 0.12f).coerceAtMost(1f)
+                forceX += fsin(drop.seed) * motion.impulse * 1.6f * k
+                forceY += fcos(drop.seed) * motion.impulse * 1.6f * k
+            }
+            drop.agitation *= (1f - 0.9f * ff * 0.016f).coerceIn(0.9f, 1f)
+
+            var targetSpike = 0f
             if (motion.hasTouch) {
-                val dx = s.x - motion.touchX
-                val dy = s.y - motion.touchY
+                val dx = motion.touchX - drop.x
+                val dy = motion.touchY - drop.y
                 val d = fhypot(dx, dy).coerceAtLeast(1f)
-                val reach = 150f * k
                 if (d < reach) {
-                    val force = (1f - d / reach) * 3.4f * s.depth
-                    s.vx += (dx / d) * force * 0.5f * ff
-                    s.vy += (dy / d) * force * 0.5f * ff
+                    val pull = 1f - d / reach
+                    targetSpike = pull * pull
+                    // Магнитная тяга: капля сползает в сторону пальца.
+                    forceX += (dx / d) * pull * 22f * k * ff
+                    forceY += (dy / d) * pull * 22f * k * ff
                 }
             }
-            s.vx *= damping
-            s.vy *= damping
-            s.x += s.vx * k * ff
-            s.y += s.vy * k * ff
-            if (s.y > height + 40f * k) {
-                s.y = -40f * k
-                s.x = random.nextFloat() * width
-                s.vx = 0f
-                s.vy = 0f
-            }
-            if (s.x < -60f * k) s.x = width + 40f * k
-            if (s.x > width + 60f * k) s.x = -40f * k
+            drop.spike += (targetSpike - drop.spike) * (0.14f * ff).coerceIn(0f, 1f)
+
+            // Вязкость: скорость затухает, капля не улетает.
+            drop.vx = drop.vx * 0.90f + forceX
+            drop.vy = drop.vy * 0.90f + forceY
+            drop.x += drop.vx * 0.14f
+            drop.y += drop.vy * 0.14f
+
+            // Мягкий тороидальный перенос с запасом на радиус.
+            val pad = drop.radius * 1.2f
+            if (drop.x < -pad) drop.x = width + pad
+            if (drop.x > width + pad) drop.x = -pad
+            if (drop.y < -pad) drop.y = height + pad
+            if (drop.y > height + pad) drop.y = -pad
         }
     }
 
     override fun draw(scope: DrawScope) {
-        if (width <= 0f || height <= 0f) return
+        if (width <= 0f || height <= 0f || drops.isEmpty()) return
         val accent = ArenaDesign.Accent
         val secondary = ArenaDesign.AccentSecondary
-        val border = ArenaDesign.Border
+        val surface = ArenaDesign.Surface
         val t = motion.time
+        val hasTouch = motion.hasTouch
+        val touchX = motion.touchX
+        val touchY = motion.touchY
 
-        // Струны заднего плана — до шардов, одним путём.
-        val strings = Path()
-        for (st in 0 until 7) {
-            val x0 = (st / 6f) * width + fsin(t * 0.3f + st) * 20f * k
-            strings.moveTo(x0, 0f)
-            strings.lineTo(x0 + 60f * k + motion.tiltX * 40f * k, height)
-        }
-        scope.drawPath(strings, border.atAlpha(0.5f), style = Stroke(width = 1f * k))
+        for (drop in drawOrder) {
+            // Направление на палец (если он есть) — вдоль него растут шипы.
+            var dirX = 1f
+            var dirY = 0f
+            var distanceToTouch = Float.MAX_VALUE
+            if (hasTouch) {
+                val dx = touchX - drop.x
+                val dy = touchY - drop.y
+                distanceToTouch = fhypot(dx, dy).coerceAtLeast(1f)
+                dirX = dx / distanceToTouch
+                dirY = dy / distanceToTouch
+            }
+            val angleToTouch = atan2(dirY, dirX)
 
-        for (s in shards) {
-            val alpha = 0.05f + 0.17f * s.depth
-            val color = if (s.hue < 0.7f) accent else secondary
-            val angle = (s.rot + fsin(t * 0.4f + s.hue * 6f) * 0.15f +
-                motion.tiltX * 0.12f) * RAD_TO_DEG
-            scope.withTransform(
-                transformBlock = {
-                    translate(s.x, s.y)
-                    rotate(degrees = angle, pivot = Offset.Zero)
-                },
-                drawBlock = {
-                    drawRect(
-                        color = color.atAlpha(alpha),
-                        topLeft = Offset(-s.w / 2f, -s.h / 2f),
-                        size = Size(s.w, s.h)
+            // Контур капли: полярный радиус с гармониками поверхностных волн.
+            val path = Path()
+            val waveBoost = 0.05f + drop.agitation * 0.14f
+            for (point in 0 until POINTS) {
+                val theta = point / POINTS.toFloat() * TAU
+                // Базовые гармоники «дыхания» мембраны.
+                var radiusHere = drop.radius * (
+                    1f +
+                        fsin(theta * 3f + drop.seed + t * 0.55f) * waveBoost +
+                        fsin(theta * 5f - drop.seed * 1.7f + t * 0.37f) * waveBoost * 0.6f
                     )
-                    drawRect(
-                        color = color.atAlpha(alpha * 1.6f),
-                        topLeft = Offset(-s.w / 2f, -s.h / 2f),
-                        size = Size(s.w * 0.35f, s.h)
-                    )
+                // Магнитный шип в сторону пальца: узкий гаусс по углу.
+                if (drop.spike > 0.01f) {
+                    var delta = theta - angleToTouch
+                    while (delta > 3.1415927f) delta -= TAU
+                    while (delta < -3.1415927f) delta += TAU
+                    val angular = delta / 0.42f
+                    val spikeProfile = fexp(-(angular * angular))
+                    radiusHere += drop.radius * drop.spike * SPIKE_LENGTH * spikeProfile
                 }
+                val px = drop.x + fcos(theta) * radiusHere
+                val py = drop.y + fsin(theta) * radiusHere
+                if (point == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            path.close()
+
+            // Тело капли: тёмно-стеклянная заливка.
+            scope.drawPath(
+                path = path,
+                color = surface.copy(alpha = 0.32f + drop.layer * 0.16f)
             )
+            // Световой ободок: акцентный контур с толщиной от слоя.
+            scope.drawPath(
+                path = path,
+                color = accent.atAlpha(0.30f + drop.layer * 0.22f + drop.spike * 0.35f),
+                style = Stroke(width = (1.2f + drop.layer) * k)
+            )
+            // Блик сверху: тонкая светлая дуга по верхней части капли.
+            val highlightStart = -2.2f
+            val highlightEnd = -1.1f
+            val highlight = Path()
+            var started = false
+            var sample = 0
+            while (sample <= 10) {
+                val theta = highlightStart + (highlightEnd - highlightStart) * (sample / 10f)
+                var radiusHere = drop.radius * (
+                    1f +
+                        fsin(theta * 3f + drop.seed + t * 0.55f) * waveBoost +
+                        fsin(theta * 5f - drop.seed * 1.7f + t * 0.37f) * waveBoost * 0.6f
+                    )
+                if (drop.spike > 0.01f) {
+                    var delta = theta - angleToTouch
+                    while (delta > 3.1415927f) delta -= TAU
+                    while (delta < -3.1415927f) delta += TAU
+                    val angular = delta / 0.42f
+                    radiusHere += drop.radius * drop.spike * SPIKE_LENGTH * fexp(-(angular * angular))
+                }
+                val px = drop.x + fcos(theta) * radiusHere
+                val py = drop.y + fsin(theta) * radiusHere
+                if (!started) {
+                    highlight.moveTo(px, py)
+                    started = true
+                } else {
+                    highlight.lineTo(px, py)
+                }
+                sample++
+            }
+            scope.drawPath(
+                path = highlight,
+                color = Color.White.atAlpha(0.10f + drop.layer * 0.10f),
+                style = Stroke(width = 1.6f * k, cap = StrokeCap.Round)
+            )
+
+            // Энергетический мостик от капли к пальцу.
+            if (hasTouch && drop.spike > 0.12f && distanceToTouch > drop.radius) {
+                val bridgeStartX = drop.x + dirX * drop.radius * (1f + drop.spike * SPIKE_LENGTH)
+                val bridgeStartY = drop.y + dirY * drop.radius * (1f + drop.spike * SPIKE_LENGTH)
+                val bridge = Path()
+                bridge.moveTo(bridgeStartX, bridgeStartY)
+                // Легкая синусоидальная дрожь у мостика, чтобы он был живым.
+                val midX = (bridgeStartX + touchX) / 2f + fsin(t * 8f + drop.seed) * 2.4f * k
+                val midY = (bridgeStartY + touchY) / 2f + fcos(t * 7f + drop.seed) * 2.4f * k
+                bridge.quadraticBezierTo(midX, midY, touchX, touchY)
+                scope.drawPath(
+                    path = bridge,
+                    color = secondary.atAlpha(drop.spike * 0.42f),
+                    style = Stroke(width = 1.2f * k, cap = StrokeCap.Round)
+                )
+                scope.drawGlowDot(
+                    x = touchX,
+                    y = touchY,
+                    radius = 26f * k,
+                    color = secondary,
+                    alpha = drop.spike * 0.10f
+                )
+            }
         }
-
-        if (motion.hasTouch) {
-            scope.drawGlowDot(motion.touchX, motion.touchY, 30f * k, accent, 0.12f)
-        }
-    }
-}
-
-/* ==========================================================================
-   7 · PLANKTON — «Планктон»: текущий фон приложения (эпоха v1.0–v1.5.1)
-   Физика сохранена дословно: ParticleField из ParticleBackground v1.5.1.
-   ========================================================================== */
-
-private class PlanktonEngine(
-    private val motion: BackgroundMotion,
-    private val count: Int,
-    private val minRadiusPx: Float,
-    private val maxRadiusPx: Float
-) : BackgroundEngine {
-
-    private val field = ParticleField(count, minRadiusPx, maxRadiusPx)
-    private var width = 0f
-    private var height = 0f
-    private var linkDistance = 0f
-    private var lineStroke = 1f
-    private var touchRadius = 0f
-
-    fun configure(linkDistancePx: Float, lineStrokePx: Float, touchRadiusPx: Float) {
-        linkDistance = linkDistancePx
-        lineStroke = lineStrokePx
-        touchRadius = touchRadiusPx
-    }
-
-    override fun resize(width: Float, height: Float) {
-        if (width <= 0f || height <= 0f) return
-        // ParticleField сам решает, когда пересобрать точки и когда просто
-        // запомнить новый размер — при выезде клавиатуры частицы не прыгают.
-        field.ensureSize(width, height)
-        this.width = width
-        this.height = height
-    }
-
-    override fun update(motion: BackgroundMotion) {
-        field.update(
-            dt = motion.dt,
-            driftX = motion.driftX,
-            driftY = motion.driftY,
-            impulse = motion.impulse,
-            touch = if (motion.hasTouch) Offset(motion.touchX, motion.touchY) else null,
-            touchRadius = touchRadius,
-            phase = motion.time.toDouble()
-        )
-    }
-
-    override fun draw(scope: DrawScope) {
-        if (width <= 0f || height <= 0f) return
-        field.draw(
-            scope = scope,
-            linkDistance = linkDistance,
-            lineStroke = lineStroke,
-            phase = motion.time.toDouble()
-        )
     }
 }
 
@@ -1653,7 +2187,7 @@ private class PlanktonEngine(
  * Общий цикл всех семи фонов: один пакет кадров, одна шина движения,
  * один сенсор. Стиль берётся из [AppSettings.backgroundStyle]; его смена
  * не пересоздаёт сенсор и цикл кадров — меняется только движок, поэтому
- * переключение в настройках мгновенное. По умолчанию — «Планктон».
+ * переключение в настройках мгновенное. По умолчанию — «Созвездия».
  *
  * @param flowParticleCount частиц «Потока»: 400 — безопасный запас 60 FPS.
  */
@@ -1685,28 +2219,44 @@ fun ParticleBackground(
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
     var frameTick by remember { mutableStateOf(0L) }
 
+    /**
+     * «Созвездия» настраиваются размерами плотности: радиус, толщина линии
+     * связи и радиус отталкивания берутся из dp, поэтому фабрика одна.
+     */
+    val constellations = {
+        ConstellationsEngine(
+            motion = motion,
+            count = particleCount,
+            minRadiusPx = minRadiusPx,
+            maxRadiusPx = maxRadiusPx
+        ).also { it.configure(linkDistancePx, lineStrokePx, touchRadiusPx) }
+    }
+
     // Движок рождается один раз на стиль и живёт между поворотами экрана.
     val engine = remember(
         AppSettings.backgroundStyle,
         particleCount,
         flowParticleCount,
         minRadiusPx,
-        maxRadiusPx
+        maxRadiusPx,
+        linkDistancePx,
+        lineStrokePx,
+        touchRadiusPx
     ) {
         when (AppSettings.backgroundStyle) {
-            BackgroundStyle.PARTICLES -> PlanktonEngine(
-                motion = motion,
-                count = particleCount,
-                minRadiusPx = minRadiusPx,
-                maxRadiusPx = maxRadiusPx
-            ).also { it.configure(linkDistancePx, lineStrokePx, touchRadiusPx) }
+            BackgroundStyle.CONSTELLATIONS -> constellations()
 
-            BackgroundStyle.AURORA -> AuroraEngine(motion)
+            BackgroundStyle.FROSTED_GLASS -> FrostedGlassEngine(motion)
+
             BackgroundStyle.FLOW -> FlowEngine(motion, flowParticleCount)
-            BackgroundStyle.TOPOGRAPHY -> TopoEngine(motion)
-            BackgroundStyle.NEURAL -> NeuralEngine(motion)
-            BackgroundStyle.INTERFERENCE -> MagneticEngine(motion)
-            BackgroundStyle.PRISM -> PrismEngine(motion)
+
+            BackgroundStyle.FRACTAL_NET -> FractalNetEngine(motion)
+
+            BackgroundStyle.LIQUID_WATER -> LiquidWaterEngine(motion)
+
+            BackgroundStyle.QUANTUM_GRID -> QuantumGridEngine(motion)
+
+            BackgroundStyle.FERROFLUID -> FerrofluidEngine(motion)
         }
     }
 
@@ -1778,11 +2328,14 @@ fun ParticleBackground(
                 }
                 previousFrame = now
                 val phase = (now - origin) / 1_000_000_000.0
+                // Сглаживание наклона идёт до чтения: даже резкий скачок
+                // сенсора доходит до фона инерционно, через smoothX/smoothY.
+                sensorDrift.smooth(dt)
                 motion.pump(
                     dtIn = dt,
                     timeIn = phase.toFloat(),
-                    driftXIn = sensorDrift.tiltX,
-                    driftYIn = sensorDrift.tiltY,
+                    driftXIn = sensorDrift.smoothX,
+                    driftYIn = sensorDrift.smoothY,
                     impulseIn = sensorDrift.impulse,
                     touch = touchState.offset
                 )
@@ -1801,7 +2354,6 @@ fun ParticleBackground(
         engine.draw(this)
     }
 }
-
 /* ==========================================================================
    МИНИ-ПРЕВЬЮ ДЛЯ НАСТРОЕК
    Компактная процедурная миниатюра 36×24.dp: характерный узор каждого
@@ -1842,6 +2394,19 @@ fun BackgroundPreviewThumb(
     }
 }
 
+/** Шестиугольник для превью «Фрактальной сети»: 6 вершин одного радиуса. */
+private fun previewHexagon(cx: Float, cy: Float, radius: Float, rotation: Float): Path {
+    val path = Path()
+    for (corner in 0 until 6) {
+        val angle = rotation + corner * 1.0471976f
+        val px = cx + cos(angle.toDouble()).toFloat() * radius
+        val py = cy + sin(angle.toDouble()).toFloat() * radius
+        if (corner == 0) path.moveTo(px, py) else path.lineTo(px, py)
+    }
+    path.close()
+    return path
+}
+
 /**
  * Рисует узор миниатюры. Вынесено из Composable в отдельную функцию
  * DrawScope, чтобы превью можно было переиспользовать в любом канвасе
@@ -1858,8 +2423,8 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
     val thin = (unit * 0.03f).coerceAtLeast(0.6f)
 
     when (style) {
-        BackgroundStyle.PARTICLES -> {
-            // Планктон: точки трёх глубин и пара созвездий-линий.
+        BackgroundStyle.CONSTELLATIONS -> {
+            // Созвездия: точки трёх глубин и пара созвездий-линий.
             val px = floatArrayOf(0.18f, 0.36f, 0.55f, 0.74f, 0.88f, 0.30f, 0.62f, 0.47f)
             val py = floatArrayOf(0.30f, 0.68f, 0.26f, 0.62f, 0.38f, 0.45f, 0.78f, 0.86f)
             val links = Path()
@@ -1880,17 +2445,41 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
             }
         }
 
-        BackgroundStyle.AURORA -> {
-            // Сияние: два мягких пятна + три луча.
-            thumbGlow(w * 0.34f, h * 0.42f, w * 0.55f, accent, 0.5f)
-            thumbGlow(w * 0.70f, h * 0.66f, w * 0.50f, secondary, 0.42f)
-            val rays = Path()
-            for (i in 0 until 3) {
-                val x = (0.28f + i * 0.22f) * w
-                rays.moveTo(x, h * 0.12f)
-                rays.lineTo(x + w * 0.05f, h * 0.92f)
+        BackgroundStyle.FROSTED_GLASS -> {
+            // Стекло: две наклонные матовые пластины со скосом и бликом сверху.
+            val plateA = Path().apply {
+                moveTo(w * 0.10f, h * 0.18f)
+                lineTo(w * 0.56f, h * 0.10f)
+                lineTo(w * 0.52f, h * 0.70f)
+                lineTo(w * 0.06f, h * 0.78f)
+                close()
             }
-            drawPath(rays, accent.atAlpha(0.30f), style = Stroke(width = thin))
+            drawPath(plateA, ArenaDesign.Surface.atAlpha(0.55f))
+            drawPath(plateA, ArenaDesign.Border.atAlpha(0.65f), style = Stroke(width = thin))
+            val plateB = Path().apply {
+                moveTo(w * 0.48f, h * 0.34f)
+                lineTo(w * 0.92f, h * 0.24f)
+                lineTo(w * 0.90f, h * 0.86f)
+                lineTo(w * 0.46f, h * 0.92f)
+                close()
+            }
+            drawPath(plateB, ArenaDesign.Surface.atAlpha(0.42f))
+            drawPath(plateB, ArenaDesign.Border.atAlpha(0.55f), style = Stroke(width = thin))
+            // Блик по верхней кромке пластины — тонкая светлая линия.
+            drawLine(
+                color = Color.White.atAlpha(0.35f),
+                start = Offset(w * 0.18f, h * 0.22f),
+                end = Offset(w * 0.44f, h * 0.17f),
+                strokeWidth = thin * 1.3f,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color.White.atAlpha(0.28f),
+                start = Offset(w * 0.56f, h * 0.37f),
+                end = Offset(w * 0.82f, h * 0.31f),
+                strokeWidth = thin * 1.2f,
+                cap = StrokeCap.Round
+            )
         }
 
         BackgroundStyle.FLOW -> {
@@ -1922,95 +2511,161 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
             drawCircle(accent.atAlpha(0.9f), thin * 1.5f, Offset(w * 0.30f, h * 0.70f))
         }
 
-        BackgroundStyle.TOPOGRAPHY -> {
-            // Топография: пять вложенных контурных линий.
-            for (line in 0 until 5) {
-                val base = (0.22f + line * 0.15f) * h
-                val path = Path()
-                var x = 0f
-                var first = true
-                while (x <= w) {
-                    val y = base +
-                        sin((x / w * 4.4f + line * 0.8f).toDouble()).toFloat() * h * 0.10f
-                    if (first) {
-                        path.moveTo(x, y)
-                        first = false
-                    } else {
-                        path.lineTo(x, y)
-                    }
-                    x += w / 20f
-                }
-                drawPath(
-                    path = path,
-                    color = (if (line > 2) secondary else accent).atAlpha(0.42f),
-                    style = Stroke(width = thin)
+        BackgroundStyle.FRACTAL_NET -> {
+            // Фрактальная сеть: внешний гексагон, вложенный повёрнутый
+            // гексагон и радиальные рёбра — фрактал виден сразу.
+            // Мягкое световое поле под ними.
+            thumbGlow(w * 0.50f, h * 0.48f, w * 0.55f, accent, 0.30f)
+            val cx = w * 0.50f
+            val cy = h * 0.50f
+            val outerR = minOf(w, h) * 0.40f
+            val innerR = outerR * 0.52f
+            val outer = previewHexagon(cx, cy, outerR, 0.26f)
+            val inner = previewHexagon(cx, cy, innerR, 0.88f)
+            drawPath(outer, ArenaDesign.Surface.atAlpha(0.45f))
+            drawPath(outer, accent.atAlpha(0.85f), style = Stroke(width = thin * 1.2f))
+            drawPath(inner, secondary.atAlpha(0.80f), style = Stroke(width = thin))
+            val ribs = Path()
+            for (corner in 0 until 6) {
+                val aOut = 0.26f + corner * 1.0471976f
+                val aIn = 0.26f + 0.62f + corner * 1.0471976f
+                ribs.moveTo(
+                    cx + cos(aOut.toDouble()).toFloat() * outerR,
+                    cy + sin(aOut.toDouble()).toFloat() * outerR
+                )
+                ribs.lineTo(
+                    cx + cos(aIn.toDouble()).toFloat() * innerR,
+                    cy + sin(aIn.toDouble()).toFloat() * innerR
                 )
             }
+            drawPath(ribs, secondary.atAlpha(0.55f), style = Stroke(width = thin * 0.8f))
+            drawCircle(accent.atAlpha(0.95f), thin * 1.8f, Offset(cx, cy))
         }
 
-        BackgroundStyle.NEURAL -> {
-            // Нейросеть: гекс-точки и связи с импульсом.
-            val points = arrayOf(
-                floatArrayOf(0.16f, 0.30f), floatArrayOf(0.42f, 0.22f),
-                floatArrayOf(0.68f, 0.34f), floatArrayOf(0.86f, 0.20f),
-                floatArrayOf(0.26f, 0.62f), floatArrayOf(0.52f, 0.56f),
-                floatArrayOf(0.78f, 0.64f), floatArrayOf(0.40f, 0.84f)
+        BackgroundStyle.LIQUID_WATER -> {
+            // Жидкая гладь: плавные световые каустики — переливчатые
+            // эллипсы разной яркости, без жёстких колец и линий.
+            thumbGlow(w * 0.32f, h * 0.40f, w * 0.42f, accent, 0.34f)
+            thumbGlow(w * 0.66f, h * 0.58f, w * 0.38f, secondary, 0.24f)
+            thumbGlow(w * 0.52f, h * 0.30f, w * 0.24f, accent, 0.26f)
+            // Гребни: три мягких светящихся эллипса со смещением.
+            for (crest in 0 until 3) {
+                val cxx = (0.22f + crest * 0.24f) * w
+                val cyy = (0.34f + (crest % 2) * 0.26f) * h
+                drawOval(
+                    color = accent.atAlpha(0.16f + crest * 0.05f),
+                    topLeft = Offset(cxx - w * 0.16f, cyy - h * 0.09f),
+                    size = Size(w * 0.32f, h * 0.18f)
+                )
+            }
+            // Тонкая бликовая полоса по гребню — «свет на воде».
+            drawLine(
+                color = Color.White.atAlpha(0.28f),
+                start = Offset(w * 0.18f, h * 0.52f),
+                end = Offset(w * 0.44f, h * 0.46f),
+                strokeWidth = thin * 1.1f,
+                cap = StrokeCap.Round
             )
-            val links = Path()
-            val chain = intArrayOf(0, 1, 2, 3, 2, 5, 4, 1, 5, 6, 5, 7)
-            var i = 0
-            while (i < chain.size - 1) {
-                val a = points[chain[i]]
-                val b = points[chain[i + 1]]
-                links.moveTo(a[0] * w, a[1] * h)
-                links.lineTo(b[0] * w, b[1] * h)
-                i += 2
-            }
-            drawPath(links, accent.atAlpha(0.45f), style = Stroke(width = thin))
-            for (point in points) {
-                drawCircle(accent.atAlpha(0.8f), thin * 1.6f, Offset(point[0] * w, point[1] * h))
-            }
-            drawCircle(secondary.atAlpha(1f), thin * 2.2f, Offset(0.52f * w, 0.56f * h))
+            drawLine(
+                color = Color.White.atAlpha(0.20f),
+                start = Offset(w * 0.58f, h * 0.64f),
+                end = Offset(w * 0.82f, h * 0.58f),
+                strokeWidth = thin * 0.9f,
+                cap = StrokeCap.Round
+            )
         }
 
-        BackgroundStyle.INTERFERENCE -> {
-            // Интерференция: три кольца с общим центром + стрелки поля.
-            drawCircle(accent.atAlpha(0.55f), w * 0.44f, Offset(w * 0.40f, h * 0.56f), style = Stroke(thin))
-            drawCircle(accent.atAlpha(0.38f), w * 0.30f, Offset(w * 0.40f, h * 0.56f), style = Stroke(thin))
-            drawCircle(secondary.atAlpha(0.42f), w * 0.16f, Offset(w * 0.40f, h * 0.56f), style = Stroke(thin))
-            val arrows = Path()
-            for (i in 0 until 6) {
-                val x = (0.10f + i * 0.15f) * w
-                val angle = -0.6f + i * 0.25f
-                val dx = cos(angle.toDouble()).toFloat() * unit * 0.07f
-                val dy = sin(angle.toDouble()).toFloat() * unit * 0.07f
-                arrows.moveTo(x - dx, h * 0.16f - dy)
-                arrows.lineTo(x + dx, h * 0.16f + dy)
-            }
-            drawPath(arrows, muted.atAlpha(0.75f), style = Stroke(thin))
-        }
-
-        BackgroundStyle.PRISM -> {
-            // Призма: три наклонных шарда разных глубин + струны.
-            val strings = Path()
-            strings.moveTo(w * 0.20f, 0f)
-            strings.lineTo(w * 0.28f, h)
-            strings.moveTo(w * 0.62f, 0f)
-            strings.lineTo(w * 0.54f, h)
-            drawPath(strings, muted.atAlpha(0.35f), style = Stroke(thin))
-            val shardColors = arrayOf(accent.atAlpha(0.85f), secondary.atAlpha(0.75f), accent.atAlpha(0.45f))
-            val sx = floatArrayOf(0.24f, 0.52f, 0.72f)
-            val sy = floatArrayOf(0.34f, 0.58f, 0.26f)
-            val sw = floatArrayOf(0.34f, 0.28f, 0.20f)
-            for (i in 0 until 3) {
-                rotate(degrees = -14f + i * 9f, pivot = Offset(sx[i] * w, sy[i] * h)) {
-                    drawRect(
-                        color = shardColors[i],
-                        topLeft = Offset((sx[i] - sw[i] / 2f) * w, sy[i] * h - thin * 1.5f),
-                        size = Size(sw[i] * w, thin * 3f)
-                    )
+        BackgroundStyle.QUANTUM_GRID -> {
+            // Квантовая решётка: изометрическая 3D-сетка с воронкой
+            // в правой нижней четверти — узлы проваливаются вниз.
+            val gx = 6
+            val gy = 4
+            val spanX = w / (gx + gy) * 1.95f
+            val spanY = spanX * 0.52f
+            val cx = w * 0.5f
+            val cy = h * 0.46f
+            val cosA = 0.8139f
+            val sinA = 0.5810f
+            val nodeX = FloatArray(gx * gy)
+            val nodeY = FloatArray(gx * gy)
+            for (j in 0 until gy) {
+                for (i in 0 until gx) {
+                    val fx = i - gx / 2f
+                    val fy = j - gy / 2f
+                    val idx = j * gx + i
+                    nodeX[idx] = cx + (fx - fy) * spanX * cosA
+                    nodeY[idx] = cy + (fx + fy) * spanY * sinA
+                    // Воронка: смещение вниз к точке (0.72w, 0.68h).
+                    val dx = nodeX[idx] - w * 0.72f
+                    val dy = nodeY[idx] - h * 0.68f
+                    val d = sqrt((dx * dx + dy * dy).toDouble()).toFloat().coerceAtLeast(1f)
+                    val well = 1f / (1f + (d / (w * 0.22f)) * (d / (w * 0.22f)) * 5f)
+                    nodeY[idx] += well * h * 0.30f
+                    nodeX[idx] += (w * 0.72f - nodeX[idx]) * well * 0.10f
                 }
             }
+            val links = Path()
+            for (j in 0 until gy) {
+                for (i in 0 until gx) {
+                    val idx = j * gx + i
+                    if (i < gx - 1) {
+                        links.moveTo(nodeX[idx], nodeY[idx])
+                        links.lineTo(nodeX[idx + 1], nodeY[idx + 1])
+                    }
+                    if (j < gy - 1) {
+                        links.moveTo(nodeX[idx], nodeY[idx])
+                        links.lineTo(nodeX[idx + gx], nodeY[idx + gx])
+                    }
+                }
+            }
+            drawPath(links, accent.atAlpha(0.55f), style = Stroke(width = thin * 0.8f))
+            for (idx in nodeX.indices) {
+                drawCircle(accent.atAlpha(0.85f), thin * 1.2f, Offset(nodeX[idx], nodeY[idx]))
+            }
+            // Ядро воронки — яркая точка вторичного цвета.
+            thumbGlow(w * 0.72f, h * 0.68f, w * 0.20f, secondary, 0.42f)
+            drawCircle(secondary.atAlpha(0.95f), thin * 1.6f, Offset(w * 0.72f, h * 0.68f))
+        }
+
+        BackgroundStyle.FERROFLUID -> {
+            // Феррофлюид: органическая капля с магнитными шипами,
+            // тянущимися вправо-вверх к «полюсу».
+            val cx = w * 0.42f
+            val cy = h * 0.58f
+            val baseR = minOf(w, h) * 0.30f
+            val spikeAngle = -0.62f
+            val path = Path()
+            val points = 24
+            for (point in 0 until points) {
+                val theta = point / points.toFloat() * 6.2831855f
+                var radius = baseR * (
+                    1f +
+                        sin((theta * 3f).toDouble()).toFloat() * 0.06f +
+                        sin((theta * 5f).toDouble()).toFloat() * 0.04f
+                    )
+                var delta = theta - spikeAngle
+                while (delta > 3.1415927f) delta -= 6.2831855f
+                while (delta < -3.1415927f) delta += 6.2831855f
+                val angular = delta / 0.40f
+                radius += baseR * 0.80f * exp(-(angular * angular).toDouble()).toFloat()
+                val px = cx + cos(theta.toDouble()).toFloat() * radius
+                val py = cy + sin(theta.toDouble()).toFloat() * radius
+                if (point == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            path.close()
+            thumbGlow(cx, cy, baseR * 1.7f, accent, 0.22f)
+            drawPath(path, ArenaDesign.Surface.atAlpha(0.55f))
+            drawPath(path, accent.atAlpha(0.90f), style = Stroke(width = thin * 1.1f))
+            // Энергетический мостик от шипа к «полюсу».
+            drawLine(
+                color = secondary.atAlpha(0.55f),
+                start = Offset(cx + cos(spikeAngle.toDouble()).toFloat() * baseR * 1.7f,
+                    cy + sin(spikeAngle.toDouble()).toFloat() * baseR * 1.7f),
+                end = Offset(w * 0.90f, h * 0.16f),
+                strokeWidth = thin * 0.8f,
+                cap = StrokeCap.Round
+            )
+            drawCircle(secondary.atAlpha(0.85f), thin * 1.4f, Offset(w * 0.90f, h * 0.16f))
         }
     }
 

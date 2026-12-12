@@ -139,13 +139,6 @@ private val RowHeight = 22.dp
 private val TrackStripHeight = 30.dp
 
 /**
- * Полоса-триггер у края экрана: пока шкала погашена, только она ловит
- * касание, чтобы вернуть полосу. Узкая, чтобы не мешать прокрутке списка.
- */
-private val EdgeTriggerWidth = 14.dp
-private val EdgeTriggerHeight = 24.dp
-
-/**
  * Тактильный скроллер-карта категорий: семь визуальных стилей из
  * прототипа `scrubber_demo.html`, переключаемых в настройках.
  *
@@ -161,6 +154,10 @@ private val EdgeTriggerHeight = 24.dp
  * остановки. Про появление и исчезновение сообщается в [onActiveChange] —
  * экран по этому сигналу плавно возвращает списку end-отступ [CategoryScrubberLaneWidth],
  * чтобы цены товаров не оказывались под подписями шкалы.
+ *
+ * Краевых триггеров нет: пока шкала погашена, над списком не висит ни одного
+ * слоя с pointerInput, поэтому тапы по карточкам и по кнопке `▴` консоли
+ * доходят без задержек. Шкала возвращается собственной прокруткой списка.
  */
 @Composable
 fun CategoryScrubber(
@@ -298,17 +295,10 @@ fun CategoryScrubber(
     }
 
     val laneHeightPxState = rememberUpdatedState(laneHeightPx)
-    // Для жестов-триггеров: они не пересоздаются при каждом переключении
-    // видимости, поэтому начатый жест не обрывается на середине.
-    val laneVisibleState = rememberUpdatedState(laneVisible)
-
-    /** Погасить шкалу с задержкой, если список уже не прокручивается. */
-    fun releaseSoon() {
-        scope.launch {
-            delay(1200)
-            if (!dragActive && !listState.isScrollInProgress) scrollActive = false
-        }
-    }
+    // Шкала интерактивна ровно пока она видна на экране: порог 0.05f ниже
+    // чувствительности глаза, но выше точки, где альфа уже точно нулевая.
+    // Пока шкала не проявилась, над списком нет ни одного перехватчика.
+    val laneInteractive = laneVisible || laneAlpha > 0.05f
 
     /** Жест по вертикальной шкале: касание и ведение пальцем. */
     fun moveToList(fraction: Float) {
@@ -338,8 +328,8 @@ fun CategoryScrubber(
                 .graphicsLayer { alpha = laneAlpha }
                 .onSizeChanged { laneWidthPx = it.width }
                 // В покое невидимый трек не перехватывает касания списка.
-                .pointerInput(style, laneVisible) {
-                    if (!laneVisible) return@pointerInput
+                .pointerInput(style, laneInteractive) {
+                    if (!laneInteractive) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
@@ -361,43 +351,9 @@ fun CategoryScrubber(
                     }
                 }
             // В покое трек погашен и не ловит касания: вертикальный свайп
-            // проходит в список. Вернуть трек можно касанием нижнего края —
-            // узкой полосой-триггером EdgeTriggerHeight. Триггер живёт в
-            // композиции всегда, но работает только у погашенного трека.
-            // Поднят над кнопкой «Наверх», чтобы не глушить её тапы.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(bottom = 62.dp)
-                    .height(EdgeTriggerHeight)
-                    .pointerInput(style) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = true)
-                            // Полоса уже видна — касание её, а не триггера.
-                            if (laneVisibleState.value) return@awaitEachGesture
-                            down.consume()
-                            scrollActive = true
-                            dragActive = true
-                            lastScrolledIndex = -1
-                            val width = size.width.toFloat()
-                            fun fractionAt(x: Float): Float =
-                                (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                            moveToList(fractionAt(down.position.x))
-                            try {
-                                drag(down.id) { change ->
-                                    change.consume()
-                                    moveToList(fractionAt(change.position.x))
-                                }
-                            } finally {
-                                dragActive = false
-                                lastScrolledIndex = -1
-                                releaseSoon()
-                            }
-                        }
-                    }
-            )
-
+            // проходит в список, как и тап по кнопке «Наверх». Отдельного
+            // краевого триггера нет — он мешал нажатиям даже при скрытой
+            // шкале, поэтому трек возвращается только собственной прокруткой.
             Box(trackModifier) {
                 Canvas(Modifier.fillMaxSize()) {
                     drawMinimalTrack(
@@ -421,9 +377,11 @@ fun CategoryScrubber(
                     laneWidthPx = it.width
                 }
                 // Жест активен только у видимой полосы: в покое скрытая
-                // шкала полностью пропускает касания к списку.
-                .pointerInput(style, laneVisible) {
-                    if (!laneVisible) return@pointerInput
+                // шкала полностью пропускает касания к списку. Ключ включает
+                // laneInteractive, поэтому слой пересоздаётся на каждом
+                // переходе видимости и не держит старую лямбду.
+                .pointerInput(style, laneInteractive) {
+                    if (!laneInteractive) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
@@ -471,40 +429,10 @@ fun CategoryScrubber(
                     }
                 }
 
-            // Шкала погашена — касания проходят в список. Разбудить её можно
-            // узким краем-триггером у правого обреза: палец на нём мгновенно
-            // зажигает полосу, дальше работает обычный жест скроллера.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = railTopInset, bottom = RailBottomInset)
-                    .fillMaxHeight()
-                    .width(EdgeTriggerWidth)
-                    .pointerInput(style) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = true)
-                            // Полоса уже видна — касание её, а не триггера.
-                            if (laneVisibleState.value) return@awaitEachGesture
-                            down.consume()
-                            scrollActive = true
-                            dragActive = true
-                            lastScrolledIndex = -1
-                            val height = laneHeightPxState.value.coerceAtLeast(1)
-                            moveToList(yToFraction(down.position.y, height))
-                            try {
-                                drag(down.id) { change ->
-                                    change.consume()
-                                    moveToList(yToFraction(change.position.y, height))
-                                }
-                            } finally {
-                                dragActive = false
-                                lastScrolledIndex = -1
-                                releaseSoon()
-                            }
-                        }
-                    }
-            )
-
+            // Пока шкала погашена, над правым краем экрана нет ни одного
+            // слоя с pointerInput: тапы доходят до карточек, кнопки `▴` и
+            // прокрутки без задержки. Шкала возвращается собственной
+            // прокруткой списка либо перетаскиванием, если она видна.
             Box(laneModifier) {
                 Canvas(Modifier.fillMaxSize()) {
                     drawScrubberStyle(
