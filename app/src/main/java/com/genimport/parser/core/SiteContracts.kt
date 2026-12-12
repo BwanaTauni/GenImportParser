@@ -1,5 +1,7 @@
 package com.genimport.parser.core
 
+import android.content.Context
+import com.genimport.parser.core.model.ParseProgress
 import com.genimport.parser.core.model.Product
 
 /**
@@ -21,6 +23,22 @@ interface SiteSourceAdapter {
 
     /** Корневой адрес каталога; по нему строится главная и страницы товаров. */
     val baseUrl: String
+
+    /**
+     * Полный прогон каталога: загрузка всех категорий, разбор карточек,
+     * слияние с локальной базой и запись на диск.
+     *
+     * Реализация выполняется на `Dispatchers.IO` и возвращает уже
+     * отсортированный по убыванию скидки список. [onProgress] вызывается
+     * по ходу разбора для строки прогресса в интерфейсе.
+     *
+     * Именно этот метод зовёт экран по кнопке «Обновить» — через него
+     * ядро и UI не знают ничего о разметке конкретного сайта.
+     */
+    suspend fun refreshCatalog(
+        context: Context,
+        onProgress: (ParseProgress) -> Unit = {}
+    ): List<Product>
 }
 
 /**

@@ -1301,7 +1301,7 @@ internal class TopographicContourEngine(private val motion: BackgroundMotion) : 
             }
             val major = levelIndex == 1 || levelIndex == 4 || levelIndex == 7
             if (major && glow > 0f) scope.drawPath(path, accent.atAlpha(glowAlpha(glow, 0.075f)), style = glowStroke)
-            scope.drawPath(path, if (major) secondary.atAlpha(0.31f) else accent.atAlpha(0.17f), if (major) mainStroke else fineStroke)
+            scope.drawPath(path, if (major) secondary.atAlpha(0.31f) else accent.atAlpha(0.17f), style = if (major) mainStroke else fineStroke)
             levelIndex += 1
         }
 
@@ -1365,7 +1365,7 @@ internal fun DrawScope.drawPreviewGaussianVortex(glow: Float) {
     val flow = Path()
     flow.moveTo(0f, h * 0.25f); flow.lineTo(w * 0.32f, h * 0.18f); flow.lineTo(w * 0.55f, h * 0.50f); flow.lineTo(w, h * 0.32f)
     flow.moveTo(0f, h * 0.72f); flow.lineTo(w * 0.28f, h * 0.52f); flow.lineTo(w * 0.73f, h * 0.78f); flow.lineTo(w, h * 0.58f)
-    drawPath(flow, secondary.atAlpha(0.58f), Stroke(width = (min(w, h) * 0.035f).coerceAtLeast(0.6f)))
+    drawPath(flow, secondary.atAlpha(0.58f), style = Stroke(width = (min(w, h) * 0.035f).coerceAtLeast(0.6f)))
     thumbGlow(w * 0.48f, h * 0.48f, w * 0.30f, accent, 0.18f + g * 0.12f)
 }
 
@@ -1426,7 +1426,7 @@ internal fun DrawScope.drawPreviewDistributedNetwork(glow: Float) {
         }
         row += 1
     }
-    drawPath(links, accent.atAlpha(0.48f), Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
+    drawPath(links, accent.atAlpha(0.48f), style = Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
     drawPath(nodePath, secondary.atAlpha(0.82f))
     thumbGlow(w * 0.48f, h * 0.49f, w * 0.24f, accent, 0.16f + g * 0.1f)
 }
@@ -1449,7 +1449,7 @@ internal fun DrawScope.drawPreviewRippleSurface(glow: Float) {
         waves.lineTo(w, y - h * 0.015f)
         row += 1
     }
-    drawPath(waves, secondary.atAlpha(0.55f), Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
+    drawPath(waves, secondary.atAlpha(0.55f), style = Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
     thumbGlow(w * 0.48f, h * 0.55f, w * 0.28f, accent, 0.14f + g * 0.12f)
 }
 
@@ -1475,8 +1475,8 @@ internal fun DrawScope.drawPreviewBuildField(glow: Float) {
         modules.moveTo(x, y); modules.lineTo(x + rw, y); modules.lineTo(x + rw, y + rh); modules.lineTo(x, y + rh); modules.close()
         i += 1
     }
-    drawPath(rails, border.atAlpha(0.55f), Stroke(width = (min(w, h) * 0.028f).coerceAtLeast(0.5f)))
-    drawPath(modules, secondary.atAlpha(0.72f), Stroke(width = (min(w, h) * 0.035f).coerceAtLeast(0.6f)))
+    drawPath(rails, border.atAlpha(0.55f), style = Stroke(width = (min(w, h) * 0.028f).coerceAtLeast(0.5f)))
+    drawPath(modules, secondary.atAlpha(0.72f), style = Stroke(width = (min(w, h) * 0.035f).coerceAtLeast(0.6f)))
     thumbGlow(w * 0.68f, h * 0.52f, w * 0.22f, accent, 0.16f + g * 0.1f)
 }
 
@@ -1494,7 +1494,7 @@ internal fun DrawScope.drawPreviewMercuryMembrane(glow: Float) {
     rings.addOval(Rect(w * 0.28f, h * 0.25f, w * 0.72f, h * 0.75f))
     rings.addOval(Rect(w * 0.36f, h * 0.33f, w * 0.64f, h * 0.67f))
     rings.addOval(Rect(w * 0.43f, h * 0.39f, w * 0.57f, h * 0.61f))
-    drawPath(rings, secondary.atAlpha(0.62f), Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
+    drawPath(rings, secondary.atAlpha(0.62f), style = Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
     thumbGlow(w * 0.44f, h * 0.36f, w * 0.24f, accent, 0.15f + g * 0.12f)
 }
 
@@ -1513,6 +1513,6 @@ internal fun DrawScope.drawPreviewTopographicContour(glow: Float) {
         contours.addOval(Rect(w * 0.5f - rx, h * 0.5f - ry, w * 0.5f + rx, h * 0.5f + ry))
         ring += 1
     }
-    drawPath(contours, if (g > 0f) secondary.atAlpha(0.68f) else accent.atAlpha(0.56f), Stroke(width = (min(w, h) * 0.028f).coerceAtLeast(0.5f)))
+    drawPath(contours, if (g > 0f) secondary.atAlpha(0.68f) else accent.atAlpha(0.56f), style = Stroke(width = (min(w, h) * 0.028f).coerceAtLeast(0.5f)))
     thumbGlow(w * 0.5f, h * 0.5f, w * 0.20f, accent, 0.12f + g * 0.12f)
 }

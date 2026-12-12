@@ -84,6 +84,7 @@ import com.genimport.parser.ui.components.ScrollToTopButton
 import com.genimport.parser.ui.components.SubCategoryHeader
 import com.genimport.parser.ui.components.SubGroupRow
 import com.genimport.parser.ui.components.TechnicalSubGroupRow
+import com.genimport.parser.ui.components.openUrl
 import com.genimport.parser.ui.dialogs.GroupManagerDialog
 import com.genimport.parser.ui.dialogs.GroupPickerDialog
 import com.genimport.parser.ui.dialogs.OtaUpdateDialog

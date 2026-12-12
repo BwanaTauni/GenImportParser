@@ -132,9 +132,9 @@ object ParserEngine : SiteSourceAdapter {
      * отсортированное по убыванию discountPercent.
      * onProgress вызывается на Dispatchers.IO и предназначен только для обновления UI-состояния.
      */
-    suspend fun refreshCatalog(
+    override suspend fun refreshCatalog(
         context: Context,
-        onProgress: (ParseProgress) -> Unit = {}
+        onProgress: (ParseProgress) -> Unit
     ): List<Product> = withContext(Dispatchers.IO) {
         // Читаем базу до сетевых запросов: она нужна для миграции и сравнения цен.
         val existing = CatalogStorage.load(context)
