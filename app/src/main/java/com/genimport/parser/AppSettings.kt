@@ -77,6 +77,12 @@ enum class ScrubberVisibility(val label: String, val hint: String) {
  * сразу после записи, а на диск значение попадает тем же вызовом сеттера.
  * Инициализация — [init] в `onCreate` MainActivity, до первого чтения.
  *
+ * Запись снаружи идёт через `enable… / set…`-функции, а не через
+ * присваивание свойствам: у всех `var` сеттер закрыт `private set`.
+ * Без этого Kotlin генерирует публичный `setThemeStyle()` у свойства,
+ * который конфликтует с функцией `setThemeStyle(style)` — JVM видит два
+ * метода с одинаковой сигнатурой (Platform declaration clash).
+ *
  * Ключи:
  *  - `otaEnabled`     — автопроверка обновлений при нажатии «Обновить»
  *                       (снимается пунктом «Без обновлений» в диалоге OTA);
@@ -132,19 +138,31 @@ object AppSettings {
     var soundEnabled by mutableStateOf(false)
         private set
 
-    /** Цветовая тема интерфейса и частиц. */
+    /**
+     * Цветовая тема интерфейса и частиц.
+     * Публичный сеттер закрыт: запись — только через [setThemeStyle].
+     */
     var themeStyle by mutableStateOf(DefaultTheme)
         private set
 
-    /** Стиль скроллера-карты категорий. */
+    /**
+     * Стиль скроллера-карты категорий.
+     * Публичный сеттер закрыт: запись — только через [setScrubberStyle].
+     */
     var scrubberStyle by mutableStateOf(DefaultScrubber)
         private set
 
-    /** Когда шкала категорий видна: на прокрутке или постоянно. */
+    /**
+     * Когда шкала категорий видна: на прокрутке или постоянно.
+     * Публичный сеттер закрыт: запись — только через [setScrubberVisibility].
+     */
     var scrubberVisibility by mutableStateOf(DefaultScrubberVisibility)
         private set
 
-    /** Живой фон с частицами. По умолчанию включён; false — статичный фон. */
+    /**
+     * Живой фон с частицами. По умолчанию включён; false — статичный фон.
+     * Публичный сеттер закрыт: запись — только через [setParticlesEnabled].
+     */
     var particlesEnabled by mutableStateOf(true)
         private set
 

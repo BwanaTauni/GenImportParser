@@ -86,7 +86,16 @@
 - `12.dp.toPx()` в Composable-скоупе выноски обёрнут в `with(density) { … }`:
   `toPx()` доступен только внутри `Density`/`DrawScope`.
 
-### 7. Частицы с выключателем
+### 7. Сборка: сеттеры настроек закрыты
+
+- У четырёх свойств `AppSettings` (`themeStyle`, `scrubberStyle`,
+  `scrubberVisibility`, `particlesEnabled`) добавлен `private set`: Kotlin
+  больше не генерирует публичный `setXxx()`, который конфликтовал с
+  одноимённой функцией-сеттером (`Platform declaration clash` на JVM).
+  Запись по-прежнему идёт через `setThemeStyle(…)`, `setScrubberStyle(…)`,
+  `setScrubberVisibility(…)`, `setParticlesEnabled(…)`.
+
+### 8. Частицы с выключателем
 
 - `ParticleBackground` при `particlesEnabled == false` не создаёт ни сенсор,
   ни цикл кадров: рисуется ровный фон темы, нагрузка — 0%.
