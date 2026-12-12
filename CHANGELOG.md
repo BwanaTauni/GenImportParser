@@ -1,5 +1,31 @@
 # Changelog — GenImport Parser
 
+## v1.1 — 2026-12-11
+
+Релиз для публикации и раздачи. Изменён ровно один существующий файл — `.github/workflows/build.yml`; добавлен `README.md`. Все `.kt`, `.kts`, `.xml` и ключ подписи не тронуты.
+
+### 1. Автопубликация APK в GitHub Releases (`.github/workflows/build.yml`)
+
+- **`permissions: contents: write`** вместо `read` — экшену нужно право создавать релиз и прикреплять к нему файл.
+- **Шаг `Copy APK with release name`** сразу после `Assemble debug APK`: `cp app/build/outputs/apk/debug/app-debug.apk GenImportParser.apk`. Чистое имя файла в корне рабочего каталога нужно, чтобы в релиз попадал `GenImportParser.apk`, а не `app-debug.apk`, и прямая ссылка на скачивание была предсказуемой.
+- **Шаг `Upload debug APK` сохранён без изменений** — артефакт `GenImportParser-APK` по-прежнему доступен во вкладке Actions (удобно для отладки и сравнения сборок).
+- **Новый шаг `Publish APK to GitHub Releases`** (`softprops/action-gh-release@v2`): `tag_name: latest`, название «GenImport Parser (Актуальная версия)», тело — «Прямая загрузка APK для Android 8.0+. Подписан постоянным ключом — обновления ставятся поверх старой версии без потери базы.», `files: GenImportParser.apk`, `make_latest: true`. Тег `latest` перезаписывается на каждом пуше в `main`, ассет с тем же именем заменяется, поэтому ссылка `https://github.com/BwanaTauni/GenImportParser/releases/latest/download/GenImportParser.apk` постоянна и всегда отдаёт свежую сборку.
+- Итог воркфлоу: 9 шагов (Checkout → JDK 17 → Gradle 8.7 → Decode keystore → Verify keystore → Assemble → Copy → Upload artifact → Publish release). Проверено парсингом YAML.
+
+### 2. Главная страница репозитория (`README.md`, новый файл)
+
+- Краткое описание проекта: автокаталогизатор и трекер скидок/новинок для `b.genimport.org`, `Android 8.0+`, офлайн-база, экспорт CSV.
+- Крупная постоянная ссылка на скачивание `GenImportParser.apk` из раздела Releases плюс ссылка на сам раздел Releases.
+- Инструкция из трёх шагов: скачать APK, установить (с пояснением про «неизвестные источники»), нажать «Обновить» для загрузки каталога; отдельно — как обновляться поверх без удаления, потери базы, избранного и групп.
+- Таблица возможностей (автокаталог, скидки, новинки, наличие, свои группы, архив, избранное, CSV, консоль событий), технические детали (Kotlin + Compose, minSdk 26, Jsoup, GitHub Actions, MediaStore для CSV) и структура репозитория.
+
+### Проверки
+
+- YAML валиден, `permissions.contents = write`, 9 шагов в job `build`.
+- `README.md`: 68 строк, ссылка на `releases/latest/download/GenImportParser.apk` — 1, упоминания установки поверх — 2.
+- Релиз: 17 файлов (прибавился `README.md`), zip проходит `testzip`, бандл содержит все секции, `// ...` = 0.
+- Исходный код приложения (`MainActivity.kt`, `ParserEngine.kt`, `Models.kt`, `EventLog.kt`, `ParticleBackground.kt`) и файлы сборки `app/build.gradle.kts`, `AndroidManifest.xml`, XML-иконки, `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties` — без изменений относительно v1.0.
+
 ## v1.0 — 2026-12-11
 
 Финальный релиз: полировка консоли событий, визуальные якоря групп верхнего уровня и чистое первое наполнение пустой базы. Изменены ровно два файла — `EventLog.kt` и `MainActivity.kt`; остальные 14 файлов проекта не тронуты.

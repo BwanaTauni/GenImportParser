@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -44,9 +44,28 @@ jobs:
       - name: Assemble debug APK
         run: gradle assembleDebug --stacktrace
 
+      # Копия с чистым именем: именно её прикрепляем к релизу, чтобы
+      # прямая ссылка .../releases/latest/download/GenImportParser.apk
+      # всегда отдавала файл без суффиксов сборки.
+      - name: Copy APK with release name
+        run: cp app/build/outputs/apk/debug/app-debug.apk GenImportParser.apk
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: GenImportParser-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      # Публикация на странице Releases: тег latest обновляется на каждом
+      # пуше, ассет с тем же именем заменяется, поэтому ссылка постоянна.
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: GenImport Parser (Актуальная версия)
+          body: |
+            Прямая загрузка APK для Android 8.0+.
+            Подписан постоянным ключом — обновления ставятся поверх старой версии без потери базы.
+          files: GenImportParser.apk
+          make_latest: true
