@@ -563,49 +563,61 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         scope.launch {
             isRefreshing = true
             EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Обновление каталога…")
+            // Пустая база: первый прогон наполняет каталог целиком,
+            // поэтому сотни строк «новинок» здесь не нужны — только сводка.
+            val wasEmpty = products.isEmpty()
             val previousUrls = products.map { it.url }.toSet()
             try {
                 val result = ParserEngine.refreshCatalog(context) { }
                 products = result
 
-                // Новинки этого запуска — позиции, которых не было до обновления.
-                val freshItems = result.filter { it.url !in previousUrls }
-                freshItems.take(10).forEach { item ->
-                    EventLog.log(LogKind.NEW_ITEM, "[НОВИНКА]", item.subGroupName, item.title)
-                }
-                if (freshItems.size > 10) {
+                if (wasEmpty) {
+                    // Первое наполнение: одна итоговая строка вместо 170+ «новинок».
                     EventLog.log(
-                        LogKind.NEW_ITEM,
-                        "[НОВИНКА]",
-                        "…ещё ${freshItems.size - 10}",
-                        "новых позиций в каталоге"
+                        LogKind.INFO,
+                        "[ПАРСЕР]",
+                        "Каталог наполнен — всего ${result.size} поз."
                     )
-                }
+                } else {
+                    // Новинки этого запуска — позиции, которых не было до обновления.
+                    val freshItems = result.filter { it.url !in previousUrls }
+                    freshItems.take(10).forEach { item ->
+                        EventLog.log(LogKind.NEW_ITEM, "[НОВИНКА]", item.subGroupName, item.title)
+                    }
+                    if (freshItems.size > 10) {
+                        EventLog.log(
+                            LogKind.NEW_ITEM,
+                            "[НОВИНКА]",
+                            "…ещё ${freshItems.size - 10}",
+                            "новых позиций в каталоге"
+                        )
+                    }
 
-                val priceDrops = result.filter { it.priceDropFlag && !it.isArchived }
-                priceDrops.take(10).forEach { item ->
-                    EventLog.log(
-                        LogKind.PRICE_DROP,
-                        "[СКИДКА]",
-                        item.subGroupName,
-                        "-${item.discountPercent}% (${formatPrice(item.currentPrice)})"
-                    )
-                }
-                if (priceDrops.size > 10) {
-                    EventLog.log(
-                        LogKind.PRICE_DROP,
-                        "[СКИДКА]",
-                        "…ещё ${priceDrops.size - 10}",
-                        "позиций подешевели"
-                    )
-                }
+                    val priceDrops = result.filter { it.priceDropFlag && !it.isArchived }
+                    priceDrops.take(10).forEach { item ->
+                        EventLog.log(
+                            LogKind.PRICE_DROP,
+                            "[СКИДКА]",
+                            item.subGroupName,
+                            "-${item.discountPercent}% (${formatPrice(item.currentPrice)})"
+                        )
+                    }
+                    if (priceDrops.size > 10) {
+                        EventLog.log(
+                            LogKind.PRICE_DROP,
+                            "[СКИДКА]",
+                            "…ещё ${priceDrops.size - 10}",
+                            "позиций подешевели"
+                        )
+                    }
 
-                EventLog.log(
-                    LogKind.INFO,
-                    "[ПАРСЕР]",
-                    "Готово",
-                    "всего ${result.size}, новинок ${freshItems.size}"
-                )
+                    EventLog.log(
+                        LogKind.INFO,
+                        "[ПАРСЕР]",
+                        "Готово",
+                        "всего ${result.size}, новинок ${freshItems.size}"
+                    )
+                }
             } catch (e: Exception) {
                 EventLog.log(
                     LogKind.INFO,
@@ -989,6 +1001,8 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 }
             }
 
+            // Первая видимая группа идёт без отбивки: верх списка уже отбит.
+            var isFirstGroup = true
             groupOrder.forEach { group ->
                 val groupProducts = grouped[group].orEmpty()
                 val isEmptyCustom = groupProducts.isEmpty() &&
@@ -1002,6 +1016,14 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 val bySubCategory = groupProducts.groupBy { product ->
                     product.customSubCategory?.trim()?.takeIf { it.isNotEmpty() }
                 }
+
+                // Отбивка сверху отделяет каждую группу от предыдущей.
+                if (!isFirstGroup) {
+                    item(key = "gap-$group") {
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                isFirstGroup = false
 
                 item(key = "group-$group") {
                     GroupHeader(
@@ -2013,11 +2035,24 @@ private fun GroupHeader(
             .fillMaxWidth()
             .padding(horizontal = 10.dp)
             .height(34.dp)
-            .arenaCard()
+            .clip(ArenaDesign.Shape)
+            .background(Color(0xFF1A2434))
+            .border(
+                BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.35f)),
+                ArenaDesign.Shape
+            )
             .clickable(onClick = onToggle)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // Маркер-полоса слева: заголовки верхнего уровня читаются как якоря.
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(18.dp)
+                .background(ArenaDesign.Accent, ArenaDesign.Shape)
+        )
+        Spacer(Modifier.width(8.dp))
         Text(
             text = if (collapsed) "▸" else "▼",
             color = ArenaDesign.Accent,

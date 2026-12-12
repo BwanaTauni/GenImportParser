@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -120,9 +123,17 @@ private fun LogKind.color(): Color = when (this) {
 }
 
 /**
+ * Общий стиль всех строк консоли: системный шрифтовой паддинг выключен,
+ * иначе нижние хвостики кириллицы («у», «р», «ц») обрезаются в 18.dp строке.
+ */
+private val consoleTextStyle = TextStyle(
+    platformStyle = PlatformTextStyle(includeFontPadding = false)
+)
+
+/**
  * Терминальная консоль событий.
- * Свёрнуто — 3 строки (54.dp) с затуханием старых записей вверх,
- * развёрнуто — 12 строк (210.dp) с прокруткой и автоскроллом к свежему.
+ * Свёрнуто — 3 строки по 18.dp (54.dp) с затуханием старых записей вверх,
+ * развёрнуто — 202.dp с прокруткой и автоскроллом к свежему.
  */
 @Composable
 fun EventConsole(modifier: Modifier = Modifier) {
@@ -145,7 +156,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .animateContentSize()
             .arenaCard()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
         // Живая строка прогресса занимает отдельные 15.dp под логом.
         val liveLines = if (liveStatus != null) 1 else 0
@@ -156,7 +167,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     if (expanded) {
                         202.dp + 15.dp * liveLines
                     } else {
-                        46.dp + 15.dp * liveLines
+                        54.dp + 15.dp * liveLines
                     }
                 )
         ) {
@@ -170,7 +181,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     verticalArrangement = Arrangement.Bottom
                 ) {
                     items(entries, key = { it.id }) { entry ->
-                        LogLine(entry = entry, alpha = 1f)
+                        LogLine(entry = entry, alpha = 1f, expanded = true)
                     }
                 }
             } else {
@@ -197,6 +208,7 @@ fun EventConsole(modifier: Modifier = Modifier) {
                     fontFamily = ArenaDesign.Mono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    style = consoleTextStyle,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
@@ -227,27 +239,36 @@ fun EventConsole(modifier: Modifier = Modifier) {
 
 /**
  * Одна строка консоли: время, цветной префикс, выделенный субъект и хвост.
- * Высота фиксированная, чтобы свёрнутый блок ровно держал три строки.
+ * В свёрнутом виде строка ровно 18.dp и текст стоит по центру; в развёрнутом
+ * высота растёт по содержимому, а subject/detail переносятся без троеточий.
  */
 @Composable
-private fun LogLine(entry: LogEntry, alpha: Float) {
+private fun LogLine(entry: LogEntry, alpha: Float, expanded: Boolean = false) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(15.dp),
-        verticalAlignment = Alignment.CenterVertically
+        modifier = if (expanded) {
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 18.dp)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .height(18.dp)
+        },
+        verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically
     ) {
         Text(
             text = entry.timestamp,
             color = ArenaDesign.TextMuted.copy(alpha = 0.65f * alpha),
             fontSize = 10.sp,
             fontFamily = ArenaDesign.Mono,
-            maxLines = 1
+            maxLines = 1,
+            style = consoleTextStyle
         )
         Text(
             text = " ",
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono
+            fontFamily = ArenaDesign.Mono,
+            style = consoleTextStyle
         )
         Text(
             text = entry.prefix,
@@ -255,12 +276,14 @@ private fun LogLine(entry: LogEntry, alpha: Float) {
             fontSize = 10.sp,
             fontFamily = ArenaDesign.Mono,
             fontWeight = FontWeight.Medium,
-            maxLines = 1
+            maxLines = 1,
+            style = consoleTextStyle
         )
         Text(
             text = " ",
             fontSize = 10.sp,
-            fontFamily = ArenaDesign.Mono
+            fontFamily = ArenaDesign.Mono,
+            style = consoleTextStyle
         )
         Text(
             text = entry.subject,
@@ -268,23 +291,28 @@ private fun LogLine(entry: LogEntry, alpha: Float) {
             fontSize = 10.sp,
             fontFamily = ArenaDesign.Mono,
             fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            style = consoleTextStyle,
+            maxLines = if (expanded) Int.MAX_VALUE else 1,
+            overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+            softWrap = expanded,
             modifier = Modifier.weight(1f, fill = false)
         )
         if (entry.detail.isNotBlank()) {
             Text(
                 text = " ",
                 fontSize = 10.sp,
-                fontFamily = ArenaDesign.Mono
+                fontFamily = ArenaDesign.Mono,
+                style = consoleTextStyle
             )
             Text(
                 text = entry.detail,
                 color = ArenaDesign.TextMuted.copy(alpha = alpha),
                 fontSize = 10.sp,
                 fontFamily = ArenaDesign.Mono,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                style = consoleTextStyle,
+                maxLines = if (expanded) Int.MAX_VALUE else 1,
+                overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                softWrap = expanded,
                 modifier = Modifier.weight(1f)
             )
         }
