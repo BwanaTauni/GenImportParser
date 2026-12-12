@@ -67,6 +67,7 @@ import com.genimport.parser.core.model.CatalogStorage
 import com.genimport.parser.core.model.CustomGroupTree
 import com.genimport.parser.core.model.Product
 import com.genimport.parser.core.model.formatPrice
+import com.genimport.parser.core.model.hasDiscount
 import com.genimport.parser.core.ota.OtaUpdater
 import com.genimport.parser.core.ota.UpdateInfo
 import com.genimport.parser.core.settings.AppSettings
@@ -91,6 +92,7 @@ import com.genimport.parser.ui.theme.ArenaDesign
 import com.genimport.parser.ui.theme.ArenaMaterialColors
 import com.genimport.parser.ui.theme.CompactChip
 import com.genimport.parser.ui.theme.QuietChip
+import com.genimport.parser.ui.theme.arenaCard
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale

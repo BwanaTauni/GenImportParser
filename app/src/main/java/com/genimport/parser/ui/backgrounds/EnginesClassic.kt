@@ -21,6 +21,9 @@ import kotlin.random.Random
  * синус-поле с предвыделенными путями шлейфов (ноль аллокаций в кадре).
  */
 
+/** Полный оборот в радианах: 2π одной константой, чтобы не считать в кадре. */
+private const val TAU = 6.2831855f
+
 internal class ConstellationsEngine(
     private val motion: BackgroundMotion,
     private val count: Int,

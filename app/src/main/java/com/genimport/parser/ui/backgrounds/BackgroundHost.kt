@@ -1,6 +1,7 @@
 package com.genimport.parser.ui.backgrounds
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -27,6 +28,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.genimport.parser.core.settings.AppSettings
 import com.genimport.parser.core.settings.BackgroundStyle
 import com.genimport.parser.ui.theme.ArenaDesign
@@ -77,6 +79,13 @@ internal class SensorDrift {
 
         /** Доля догона за кадр для уже отфильтрованного наклона. */
         const val tiltResponse = 0.16f
+
+        /**
+         * Порог встряски: насколько модуль ускорения должен превысить
+         * земное g, чтобы это считалось тряской, а не жестом. 6.5 м/с²
+         * отсекает ходьбу и лёгкие покачивания, но ловит резкий рывок.
+         */
+        private const val SHAKE_THRESHOLD = 6.5f
     }
 
     @Volatile
@@ -402,6 +411,29 @@ internal fun fhypot(x: Float, y: Float): Float = sqrt(x * x + y * y)
 
 /** Эталонная ширина макета: все движки масштабируются от неё. */
 internal const val DEMO_BASE_WIDTH = 390f
+
+/**
+ * Частиц в «Потоке»: 400 — проверенный на телефоне запас 60 FPS.
+ * Больше даёт более плотное поле, но кадр начинает проседать на слабых GPU.
+ */
+internal const val FLOW_PARTICLES = 400
+
+/**
+ * Ближайший [LifecycleOwner] для контекста: Activity или ContextWrapper.
+ *
+ * Нужен, чтобы сенсор регистрировался и снимался вместе с экраном, а не
+ * висел в фоне. Если владельца нет (например, контекст приложения в превью),
+ * возвращается null — вызывающий код в этом случае регистрирует сенсор
+ * безусловно, как раньше.
+ */
+internal fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is LifecycleOwner) return current
+        current = current.baseContext
+    }
+    return if (current is LifecycleOwner) current else null
+}
 
 /** Цвет с гарантированно допустимой альфой 0..1. */
 internal fun Color.atAlpha(alpha: Float): Color = copy(alpha = alpha.coerceIn(0f, 1f))

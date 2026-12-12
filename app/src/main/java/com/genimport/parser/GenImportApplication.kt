@@ -16,9 +16,6 @@ class GenImportApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        CatalogService.install(
-            classifier = AutoCategorizer,
-            source = ParserEngine
-        )
+        CatalogService.install(AutoCategorizer, ParserEngine)
     }
 }

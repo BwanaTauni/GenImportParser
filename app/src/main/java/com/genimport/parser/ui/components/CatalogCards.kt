@@ -6,6 +6,8 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -23,26 +25,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.genimport.parser.RowActions
 import com.genimport.parser.RowTag
 import com.genimport.parser.core.model.Product
 import com.genimport.parser.core.model.formatPrice
+import com.genimport.parser.discountRange
+import com.genimport.parser.formatSeenAt
 import com.genimport.parser.ui.theme.ArenaDesign
 import com.genimport.parser.ui.theme.ExpandArrow
 import com.genimport.parser.ui.theme.FadingText
 import com.genimport.parser.ui.theme.TrashIcon
+import com.genimport.parser.ui.theme.arenaCard
+import kotlinx.coroutines.delay
 
 /**
  * Карточки каталога: заголовок группы, подзаголовок подгруппы, техническая
@@ -53,7 +62,7 @@ import com.genimport.parser.ui.theme.TrashIcon
  */
 
 @Composable
-private fun GroupHeader(
+internal fun GroupHeader(
     title: String,
     positionCount: Int,
     subGroupCount: Int,
@@ -136,7 +145,7 @@ private fun GroupHeader(
  * поэтому строка читается как естественное продолжение дерева.
  */
 @Composable
-private fun SubCategoryHeader(
+internal fun SubCategoryHeader(
     name: String,
     count: Int,
     expanded: Boolean,
@@ -227,7 +236,7 @@ private fun SubCategoryHeader(
  * своё состояние на каждый экземпляр, чтобы не держать ключи в экране.
  */
 @Composable
-private fun TechnicalSubGroupRow(
+internal fun TechnicalSubGroupRow(
     name: String,
     products: List<Product>,
     indent: Dp,
@@ -295,7 +304,7 @@ private fun TechnicalSubGroupRow(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CompactProductRow(product: Product, archiveMode: Boolean, actions: RowActions) {
+internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: RowActions) {
     // Отсутствующий товар остаётся в списке, но строка приглушается.
     val contentAlpha = if (product.inStock) 1f else 0.48f
     val metaLine = when {
@@ -507,7 +516,7 @@ private fun FullTextPlate(
 }
 
 @Composable
-private fun SubGroupRow(
+internal fun SubGroupRow(
     name: String,
     count: Int,
     expanded: Boolean,
@@ -665,7 +674,7 @@ private fun CompactTag(text: String, color: Color, onClick: () -> Unit) {
 }
 
 /** Открытие карточки товара на сайте. */
-private fun openUrl(context: Context, url: String) {
+internal fun openUrl(context: Context, url: String) {
     if (url.isBlank()) return
     try {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))

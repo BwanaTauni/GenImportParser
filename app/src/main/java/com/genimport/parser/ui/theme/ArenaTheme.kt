@@ -1,10 +1,12 @@
 package com.genimport.parser.ui.theme
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,15 +18,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.toPx
 import com.genimport.parser.core.settings.AppSettings
 import com.genimport.parser.core.settings.AppThemeStyle
 
@@ -222,7 +233,7 @@ fun Modifier.arenaCard(): Modifier {
  * последние [fade] dp уходят в прозрачность без троеточия.
  */
 @Composable
-private fun FadingText(
+internal fun FadingText(
     text: String,
     color: Color,
     fontSize: TextUnit,
@@ -258,7 +269,7 @@ private fun FadingText(
 
 /** Кнопка раскрытия полного текста: компактная стрелка с увеличенной зоной нажатия. */
 @Composable
-private fun ExpandArrow(onClick: () -> Unit) {
+internal fun ExpandArrow(onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .width(28.dp)
@@ -280,7 +291,7 @@ private fun ExpandArrow(onClick: () -> Unit) {
  * и две вертикальные штрих-линии внутри. Без эмодзи и внешних ресурсов.
  */
 @Composable
-private fun TrashIcon(tint: Color = ArenaDesign.TextMuted) {
+internal fun TrashIcon(tint: Color = ArenaDesign.TextMuted) {
     Canvas(
         modifier = Modifier
             .width(14.dp)
@@ -356,7 +367,7 @@ private fun TrashIcon(tint: Color = ArenaDesign.TextMuted) {
  * рамка и лёгкая акцентная подложка у выбранного, тихий контур у прочих.
  */
 @Composable
-private fun CompactChip(
+internal fun CompactChip(
     text: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -396,7 +407,7 @@ private fun CompactChip(
  * тихий контур и фон. Подсвечивается только в активном состоянии сортировки.
  */
 @Composable
-private fun QuietChip(text: String, active: Boolean, onClick: () -> Unit) {
+internal fun QuietChip(text: String, active: Boolean, onClick: () -> Unit) {
     val contentColor = if (active) ArenaDesign.Accent else ArenaDesign.TextMuted
     val borderColor = if (active) ArenaDesign.Accent.copy(alpha = 0.55f) else ArenaDesign.Border
     val background = if (active) ArenaDesign.Accent.copy(alpha = 0.10f) else ArenaDesign.SurfaceTranslucent

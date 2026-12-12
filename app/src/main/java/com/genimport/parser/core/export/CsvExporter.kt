@@ -7,7 +7,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import com.genimport.parser.core.model.Product
-import com.genimport.parser.core.model.buildCsv
+import com.genimport.parser.core.model.formatPriceRaw
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date

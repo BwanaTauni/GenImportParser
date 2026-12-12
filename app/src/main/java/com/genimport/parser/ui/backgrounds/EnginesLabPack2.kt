@@ -137,7 +137,7 @@ internal class AuroraEngine(private val motion: BackgroundMotion) : BackgroundEn
             val tint = if (layer == 1) secondary else accent
             val alpha = 0.095f + layer * 0.018f
             scope.drawPath(path, tint.atAlpha(alpha))
-            if (glow > 0f) scope.drawPath(path, tint.atAlpha(glowAlpha(glow, 0.075f)), glowStroke)
+            if (glow > 0f) scope.drawPath(path, tint.atAlpha(glowAlpha(glow, 0.075f)), style = glowStroke)
             layer += 1
         }
 
@@ -156,8 +156,8 @@ internal class AuroraEngine(private val motion: BackgroundMotion) : BackgroundEn
             }
             strand += 1
         }
-        if (glow > 0f) scope.drawPath(threadsPath, accent.atAlpha(glowAlpha(glow, 0.12f)), glowStroke)
-        scope.drawPath(threadsPath, secondary.atAlpha(0.13f), fineStroke)
+        if (glow > 0f) scope.drawPath(threadsPath, accent.atAlpha(glowAlpha(glow, 0.12f)), style = glowStroke)
+        scope.drawPath(threadsPath, secondary.atAlpha(0.13f), style = fineStroke)
 
         horizonPath.reset()
         var i = 0
@@ -168,14 +168,14 @@ internal class AuroraEngine(private val motion: BackgroundMotion) : BackgroundEn
             if (i == 0) horizonPath.moveTo(x, y) else horizonPath.lineTo(x, y)
             i += 1
         }
-        scope.drawPath(horizonPath, soft.atAlpha(0.28f), fineStroke)
+        scope.drawPath(horizonPath, soft.atAlpha(0.28f), style = fineStroke)
 
         if (touchPower > 0.025f) {
             touchPath.reset()
             val radius = min(width, height) * (0.035f + (1f - touchPower) * 0.15f)
             touchPath.addOval(Rect(touchX - radius * 1.25f, touchY - radius * 0.65f, touchX + radius * 1.25f, touchY + radius * 0.65f))
             touchPath.addOval(Rect(touchX - radius * 1.72f, touchY - radius * 0.91f, touchX + radius * 1.72f, touchY + radius * 0.91f))
-            scope.drawPath(touchPath, secondary.atAlpha(0.17f * touchPower), fineStroke)
+            scope.drawPath(touchPath, secondary.atAlpha(0.17f * touchPower), style = fineStroke)
         }
     }
 }
@@ -302,8 +302,8 @@ internal class GaussianVortexEngine(private val motion: BackgroundMotion) : Back
             }
             line += 1
         }
-        if (glow > 0f) scope.drawPath(streamPath, accent.atAlpha(glowAlpha(glow, 0.10f)), glowStroke)
-        scope.drawPath(streamPath, secondary.atAlpha(0.19f), mainStroke)
+        if (glow > 0f) scope.drawPath(streamPath, accent.atAlpha(glowAlpha(glow, 0.10f)), style = glowStroke)
+        scope.drawPath(streamPath, secondary.atAlpha(0.19f), style = mainStroke)
 
         counterFlowPath.reset()
         line = 0
@@ -338,14 +338,14 @@ internal class GaussianVortexEngine(private val motion: BackgroundMotion) : Back
             }
             line += 1
         }
-        scope.drawPath(counterFlowPath, accent.atAlpha(0.13f), fineStroke)
+        scope.drawPath(counterFlowPath, accent.atAlpha(0.13f), style = fineStroke)
 
         if (touchPower > 0.025f) {
             touchPath.reset()
             val radius = min(width, height) * (0.045f + (1f - touchPower) * 0.13f)
             touchPath.addOval(Rect(touchX - radius * 1.3f, touchY - radius * 0.76f, touchX + radius * 1.3f, touchY + radius * 0.76f))
             touchPath.addOval(Rect(touchX - radius * 1.85f, touchY - radius * 1.05f, touchX + radius * 1.85f, touchY + radius * 1.05f))
-            scope.drawPath(touchPath, secondary.atAlpha(0.16f * touchPower), fineStroke)
+            scope.drawPath(touchPath, secondary.atAlpha(0.16f * touchPower), style = fineStroke)
         }
     }
 }
@@ -435,7 +435,7 @@ internal class VolumetricMistEngine(private val motion: BackgroundMotion) : Back
             path.close()
             val tint = if (layer % 2 == 0) secondary else accent
             scope.drawPath(path, tint.atAlpha(0.09f + layer * 0.018f))
-            if (glow > 0f) scope.drawPath(path, tint.atAlpha(glowAlpha(glow, 0.055f)), glowStroke)
+            if (glow > 0f) scope.drawPath(path, tint.atAlpha(glowAlpha(glow, 0.055f)), style = glowStroke)
             layer += 1
         }
 
@@ -453,7 +453,7 @@ internal class VolumetricMistEngine(private val motion: BackgroundMotion) : Back
             }
             strand += 1
         }
-        scope.drawPath(filaments, secondary.atAlpha(0.09f), fineStroke)
+        scope.drawPath(filaments, secondary.atAlpha(0.09f), style = fineStroke)
 
         if (touchPower > 0.025f) {
             vortexPath.reset()
@@ -468,8 +468,8 @@ internal class VolumetricMistEngine(private val motion: BackgroundMotion) : Back
                 if (i == 0) vortexPath.moveTo(x, y) else vortexPath.lineTo(x, y)
                 i += 1
             }
-            scope.drawPath(vortexPath, secondary.atAlpha(0.22f * touchPower), mainStroke)
-            if (glow > 0f) scope.drawPath(vortexPath, accent.atAlpha(glowAlpha(glow, 0.1f)), glowStroke)
+            scope.drawPath(vortexPath, secondary.atAlpha(0.22f * touchPower), style = mainStroke)
+            if (glow > 0f) scope.drawPath(vortexPath, accent.atAlpha(glowAlpha(glow, 0.1f)), style = glowStroke)
         }
     }
 }
@@ -608,9 +608,9 @@ internal class DistributedNetworkEngine(private val motion: BackgroundMotion) : 
             edges.lineTo(x1, y1)
             edge += 1
         }
-        scope.drawPath(rearEdges, soft.atAlpha(0.40f), fineStroke)
-        if (glow > 0f) scope.drawPath(edges, accent.atAlpha(glowAlpha(glow, 0.07f)), glowStroke)
-        scope.drawPath(edges, secondary.atAlpha(0.19f), fineStroke)
+        scope.drawPath(rearEdges, soft.atAlpha(0.40f), style = fineStroke)
+        if (glow > 0f) scope.drawPath(edges, accent.atAlpha(glowAlpha(glow, 0.07f)), style = glowStroke)
+        scope.drawPath(edges, secondary.atAlpha(0.19f), style = fineStroke)
 
         packets.reset()
         edge = 0
@@ -654,7 +654,7 @@ internal class DistributedNetworkEngine(private val motion: BackgroundMotion) : 
             val radius = width * (0.035f + (1f - touchPower) * 0.10f)
             touchPath.addOval(Rect(touchX - radius, touchY - radius * 0.62f, touchX + radius, touchY + radius * 0.62f))
             touchPath.addOval(Rect(touchX - radius * 1.55f, touchY - radius, touchX + radius * 1.55f, touchY + radius))
-            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), fineStroke)
+            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), style = fineStroke)
         }
     }
 }
@@ -798,8 +798,8 @@ internal class RippleSurfaceEngine(private val motion: BackgroundMotion) : Backg
             }
             y += 3
         }
-        if (glow > 0f) scope.drawPath(wavePath, accent.atAlpha(glowAlpha(glow, 0.08f)), glowStroke)
-        scope.drawPath(wavePath, secondary.atAlpha(0.23f), mainStroke)
+        if (glow > 0f) scope.drawPath(wavePath, accent.atAlpha(glowAlpha(glow, 0.08f)), style = glowStroke)
+        scope.drawPath(wavePath, secondary.atAlpha(0.23f), style = mainStroke)
 
         underWavePath.reset()
         y = 1
@@ -815,7 +815,7 @@ internal class RippleSurfaceEngine(private val motion: BackgroundMotion) : Backg
             }
             y += 4
         }
-        scope.drawPath(underWavePath, accent.atAlpha(0.12f), fineStroke)
+        scope.drawPath(underWavePath, accent.atAlpha(0.12f), style = fineStroke)
 
         crestPath.reset()
         y = 2
@@ -835,13 +835,13 @@ internal class RippleSurfaceEngine(private val motion: BackgroundMotion) : Backg
             }
             y += 2
         }
-        scope.drawPath(crestPath, secondary.atAlpha(0.28f), fineStroke)
+        scope.drawPath(crestPath, secondary.atAlpha(0.28f), style = fineStroke)
 
         if (touchPower > 0.025f) {
             touchPath.reset()
             val radius = min(width, height) * (0.035f + (1f - touchPower) * 0.12f)
             touchPath.addOval(Rect(touchX - radius, touchY - radius * 0.7f, touchX + radius, touchY + radius * 0.7f))
-            scope.drawPath(touchPath, accent.atAlpha(0.15f * touchPower), fineStroke)
+            scope.drawPath(touchPath, accent.atAlpha(0.15f * touchPower), style = fineStroke)
         }
     }
 }
@@ -980,7 +980,7 @@ internal class BuildFieldEngine(private val motion: BackgroundMotion) : Backgrou
             }
             row += 1
         }
-        scope.drawPath(railsPath, border.atAlpha(0.46f), fineStroke)
+        scope.drawPath(railsPath, border.atAlpha(0.46f), style = fineStroke)
 
         modulesPath.reset()
         var i = 0
@@ -1004,8 +1004,8 @@ internal class BuildFieldEngine(private val motion: BackgroundMotion) : Backgrou
             modulesPath.lineTo(moduleX[i] - halfW * 0.65f + progress, moduleY[i])
             i += 1
         }
-        if (glow > 0f) scope.drawPath(modulesPath, accent.atAlpha(glowAlpha(glow, 0.085f)), glowStroke)
-        scope.drawPath(modulesPath, secondary.atAlpha(0.3f), mainStroke)
+        if (glow > 0f) scope.drawPath(modulesPath, accent.atAlpha(glowAlpha(glow, 0.085f)), style = glowStroke)
+        scope.drawPath(modulesPath, secondary.atAlpha(0.3f), style = mainStroke)
 
         packetsPath.reset()
         i = 0
@@ -1024,7 +1024,7 @@ internal class BuildFieldEngine(private val motion: BackgroundMotion) : Backgrou
             val radius = min(width, height) * (0.035f + (1f - touchPower) * 0.12f)
             touchPath.addRect(Rect(touchX - radius * 1.25f, touchY - radius * 0.72f, touchX + radius * 1.25f, touchY + radius * 0.72f))
             touchPath.addRect(Rect(touchX - radius * 1.72f, touchY - radius, touchX + radius * 1.72f, touchY + radius))
-            scope.drawPath(touchPath, accent.atAlpha(0.18f * touchPower), fineStroke)
+            scope.drawPath(touchPath, accent.atAlpha(0.18f * touchPower), style = fineStroke)
         }
     }
 }
@@ -1113,7 +1113,7 @@ internal class MercuryMembraneEngine(private val motion: BackgroundMotion) : Bac
         val cy = height * (0.53f + tiltY * 0.06f)
         mainPool.reset()
         appendBlob(mainPool, cx, cy, width * 0.39f, height * 0.28f, 2.1f, 1f, 104)
-        if (glow > 0f) scope.drawPath(mainPool, accent.atAlpha(glowAlpha(glow, 0.08f)), glowStroke)
+        if (glow > 0f) scope.drawPath(mainPool, accent.atAlpha(glowAlpha(glow, 0.08f)), style = glowStroke)
         scope.drawPath(mainPool, secondary.atAlpha(0.20f))
 
         contours.reset()
@@ -1122,7 +1122,7 @@ internal class MercuryMembraneEngine(private val motion: BackgroundMotion) : Bac
             appendBlob(contours, cx, cy, width * (0.12f + ring * 0.058f), height * (0.075f + ring * 0.04f), 2.2f + ring * 0.41f, 1f, 72)
             ring += 1
         }
-        scope.drawPath(contours, accent.atAlpha(0.18f), fineStroke)
+        scope.drawPath(contours, accent.atAlpha(0.18f), style = fineStroke)
 
         highlight.reset()
         var i = 0
@@ -1133,7 +1133,7 @@ internal class MercuryMembraneEngine(private val motion: BackgroundMotion) : Bac
             if (i == 0) highlight.moveTo(x, y) else highlight.lineTo(x, y)
             i += 1
         }
-        scope.drawPath(highlight, secondary.atAlpha(0.30f), mainStroke)
+        scope.drawPath(highlight, secondary.atAlpha(0.30f), style = mainStroke)
 
         if (touchPower > 0.025f) {
             touchPath.reset()
@@ -1145,7 +1145,7 @@ internal class MercuryMembraneEngine(private val motion: BackgroundMotion) : Bac
                 touchPath.addOval(Rect(touchX - rx, touchY - ry, touchX + rx, touchY + ry))
                 i += 1
             }
-            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), fineStroke)
+            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), style = fineStroke)
         }
     }
 }
@@ -1300,7 +1300,7 @@ internal class TopographicContourEngine(private val motion: BackgroundMotion) : 
                 gy += 1
             }
             val major = levelIndex == 1 || levelIndex == 4 || levelIndex == 7
-            if (major && glow > 0f) scope.drawPath(path, accent.atAlpha(glowAlpha(glow, 0.075f)), glowStroke)
+            if (major && glow > 0f) scope.drawPath(path, accent.atAlpha(glowAlpha(glow, 0.075f)), style = glowStroke)
             scope.drawPath(path, if (major) secondary.atAlpha(0.31f) else accent.atAlpha(0.17f), if (major) mainStroke else fineStroke)
             levelIndex += 1
         }
@@ -1310,7 +1310,7 @@ internal class TopographicContourEngine(private val motion: BackgroundMotion) : 
             val radius = min(width, height) * (0.045f + (1f - touchPower) * 0.16f)
             touchPath.addOval(Rect(touchX - radius, touchY - radius * 0.68f, touchX + radius, touchY + radius * 0.68f))
             touchPath.addOval(Rect(touchX - radius * 1.42f, touchY - radius, touchX + radius * 1.42f, touchY + radius))
-            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), fineStroke)
+            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), style = fineStroke)
         }
     }
 }

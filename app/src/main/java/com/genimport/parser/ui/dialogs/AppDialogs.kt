@@ -21,10 +21,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -40,11 +43,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.genimport.parser.BuildConfig
 import com.genimport.parser.core.model.CustomGroupTree
 import com.genimport.parser.core.model.Product
 import com.genimport.parser.core.ota.UpdateInfo
@@ -172,7 +181,7 @@ private fun ArenaDialogHeader(
  * закрытия окна: фон и цвета меняются прямо за стенками диалога.
  */
 @Composable
-private fun SettingsDialog(
+internal fun SettingsDialog(
     visible: Boolean,
     onDismiss: () -> Unit,
     onCheckNow: () -> Unit
@@ -762,7 +771,7 @@ private fun SettingsToggleRow(
  * в прогресс-бар 0f..1f, повторный тап заблокирован.
  */
 @Composable
-private fun OtaUpdateDialog(
+internal fun OtaUpdateDialog(
     info: UpdateInfo,
     progress: Float,
     installing: Boolean,
@@ -836,7 +845,7 @@ private fun OtaUpdateDialog(
  * Оформление в стиле ArenaDesign: непрозрачный фон, тонкая рамка, mono.
  */
 @Composable
-private fun GroupPickerDialog(
+internal fun GroupPickerDialog(
     product: Product?,
     tree: CustomGroupTree.Snapshot,
     onDismiss: () -> Unit,
@@ -1036,7 +1045,7 @@ private fun GroupPickerDialog(
  * в консоль событий через колбэки экрана.
  */
 @Composable
-private fun GroupManagerDialog(
+internal fun GroupManagerDialog(
     visible: Boolean,
     tree: CustomGroupTree.Snapshot,
     onDismiss: () -> Unit,

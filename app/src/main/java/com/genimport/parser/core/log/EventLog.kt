@@ -27,10 +27,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.genimport.parser.ui.theme.arenaCard
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -283,7 +285,7 @@ private fun LogLine(
     alpha: Float,
     expanded: Boolean = false,
     colors: ConsoleColors = defaultConsoleColors
-, colors = colors) {
+) {
     Row(
         modifier = if (expanded) {
             Modifier
