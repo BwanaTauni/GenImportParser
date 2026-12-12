@@ -100,8 +100,15 @@ data class CategorySegment(
  */
 val CategoryScrubberLaneWidth = 88.dp
 
-/** Высота шкалы по вертикали: 85% экрана, как в прототипе. */
-private const val RailHeightFraction = 0.85f
+/**
+ * Вертикальные границы дорожки: шкала начинается ПОСЛЕ шапки и консоли
+ * событий. Невидимый триггер, лежащий на самой полосе, больше не накрывает
+ * правый нижний угол консоли (стрелку сворачивания `▾`), поэтому она
+ * срабатывает с первого нажатия. Высота не фиксированная (85%): дорожка
+ * тянется до нижнего отступа, а не свисает по центру экрана.
+ */
+private val RailTopInset = 185.dp
+private val RailBottomInset = 24.dp
 
 /** Толщина сегментов: база у края и пик «волны» у линзы (вариант А). */
 private val SegmentBaseWidth = 4.dp
@@ -201,24 +208,45 @@ fun CategoryScrubber(
         onDispose { onActiveChange(false) }
     }
 
-    // --- Непрерывная позиция списка, один-к-одному со скроллом ----------
+    // --- Позиция списка по ЦЕНТРУ видимой области, а не по верхнему краю ---
+    // Раньше считался firstVisibleItemIndex, и индикатор отставал от того, на
+    // что смотрит пользователь, на 1–2 категории. Теперь опорная точка —
+    // середина экрана: на шкале горит та категория, чей заголовок в фокусе.
     val visibleInfos = listState.layoutInfo.visibleItemsInfo
-    val averageItemHeight = if (visibleInfos.isEmpty()) {
-        1f
-    } else {
-        visibleInfos.sumOf { it.size }.toFloat() / visibleInfos.size
-    }
-    val scrollOffsetFraction = if (averageItemHeight <= 0f) {
-        0f
-    } else {
-        (listState.firstVisibleItemScrollOffset / averageItemHeight).coerceIn(0f, 1f)
-    }
-    val listPosition = listState.firstVisibleItemIndex + scrollOffsetFraction
     val totalLazyItems = listState.layoutInfo.totalItemsCount
-    val idleFraction = fractionForListPosition(listPosition, segments, totalLazyItems)
+    // Середина окна просмотра в координатах LazyList: offsets элементов
+    // отсчитываются от viewportStartOffset, поэтому центр — их полусумма.
+    val viewportStart = listState.layoutInfo.viewportStartOffset
+    val viewportEnd = listState.layoutInfo.viewportEndOffset
+    val centerIndex = if (visibleInfos.isEmpty() || viewportEnd <= viewportStart) {
+        listState.firstVisibleItemIndex.toFloat()
+    } else {
+        val centerPx = (viewportStart + viewportEnd) / 2
+        val hit = visibleInfos.firstOrNull { info ->
+            centerPx in info.offset..(info.offset + info.size)
+        }
+        val base = hit ?: visibleInfos.first()
+        val inside = ((centerPx - base.offset).toFloat() / base.size.coerceAtLeast(1))
+            .coerceIn(0f, 1f)
+        base.index + inside
+    }
+    val atEnd = !listState.canScrollForward && totalLazyItems > 0
+    // Конец списка — линза плавно доводится до 1.0f, не залипая на предпоследней.
+    val listPosition = if (atEnd) (totalLazyItems - 1).toFloat() else centerIndex
+    val idleFraction = if (atEnd) 1f else {
+        fractionForListPosition(listPosition, segments, totalLazyItems)
+    }
+    // Сглаживание: центр экрана перескакивает между строками рывками, поэтому
+    // линза догоняет цель коротким твином, а не прыгает на строку вперёд.
+    // animateFloatAsState не держит кадровый цикл, когда цель стабильна.
+    val smoothFraction by animateFloatAsState(
+        targetValue = idleFraction,
+        animationSpec = tween(durationMillis = 160),
+        label = "scrubberIdleFraction"
+    )
 
-    // На зажатии линза строго под пальцем, иначе — за скроллом.
-    val lensFraction = if (dragActive) dragFraction else idleFraction
+    // На зажатии линза строго под пальцем, иначе — за сглаженным центром.
+    val lensFraction = if (dragActive) dragFraction else smoothFraction
 
     // Доля видимого окна списка: высота линзы и заливка окна.
     val viewportFraction = if (totalLazyItems <= 0) {
@@ -322,10 +350,12 @@ fun CategoryScrubber(
             // проходит в список. Вернуть трек можно касанием нижнего края —
             // узкой полосой-триггером EdgeTriggerHeight. Триггер живёт в
             // композиции всегда, но работает только у погашенного трека.
+            // Поднят над кнопкой «Наверх», чтобы не глушить её тапы.
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .padding(bottom = 62.dp)
                     .height(EdgeTriggerHeight)
                     .pointerInput(style) {
                         awaitEachGesture {
@@ -367,8 +397,9 @@ fun CategoryScrubber(
         } else {
             // --- А, Б, В, Г, Д, Ж: вертикальная полоса у правого края.
             val laneModifier = Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight(RailHeightFraction)
+                .align(Alignment.TopEnd)
+                .padding(top = RailTopInset, bottom = RailBottomInset)
+                .fillMaxHeight()
                 .width(CategoryScrubberLaneWidth)
                 .graphicsLayer { alpha = laneAlpha }
                 .onSizeChanged {
@@ -431,8 +462,9 @@ fun CategoryScrubber(
             // зажигает полосу, дальше работает обычный жест скроллера.
             Box(
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight(RailHeightFraction)
+                    .align(Alignment.TopEnd)
+                    .padding(top = RailTopInset, bottom = RailBottomInset)
+                    .fillMaxHeight()
                     .width(EdgeTriggerWidth)
                     .pointerInput(style) {
                         awaitEachGesture {
@@ -476,16 +508,17 @@ fun CategoryScrubber(
         if (dragActive) {
             val calloutSegment = segments.getOrNull(sector)
             if (calloutSegment != null) {
-                // Полоса занимает 85% высоты экрана по центру, значит её верх
-                // отстоит от верха на (1 - RailHeightFraction) / 2 высоты.
+                // Дорожка начинается сразу под шапкой и консолью, поэтому
+                // выноска живёт в той же зоне: pointerPx считается от верха
+                // области скроллера с учётом верхнего отступа дорожки.
                 val laneH = laneHeightPx.toFloat().coerceAtLeast(1f)
-                val topInset = laneH * (1f - RailHeightFraction) / (2f * RailHeightFraction)
-                val pointerPx = topInset + lensFraction.coerceIn(0f, 1f) * laneH
-                val stagePx = laneH / RailHeightFraction
                 val calloutH = calloutHeightPx.toFloat()
-                val maxTopPx = (stagePx - calloutH - with(density) { 12.dp.toPx() })
-                    .coerceAtLeast(0f)
-                val topPx = (pointerPx - calloutH * 0.5f).coerceIn(0f, maxTopPx)
+                val topPx = with(density) {
+                    val railTop = RailTopInset.toPx()
+                    val maxTop = (railTop + laneH - calloutH).coerceAtLeast(railTop)
+                    (railTop + lensFraction.coerceIn(0f, 1f) * laneH - calloutH * 0.5f)
+                        .coerceIn(railTop, maxTop)
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -14,8 +14,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -28,6 +26,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,15 +49,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -94,6 +89,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -505,14 +502,6 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     var otaInstalling by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
-    // Шкала категорий активна (скролл/драг или режим «Всегда»): список
-    // уезжает влево плавно, чтобы цены не оказались под подписями.
-    var scrubberVisible by remember { mutableStateOf(false) }
-    val laneInset by animateDpAsState(
-        targetValue = if (scrubberVisible) CategoryScrubberLaneWidth else 10.dp,
-        animationSpec = tween(durationMillis = 240),
-        label = "scrubberLaneInset"
-    )
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { CatalogStorage.load(context) }
@@ -864,7 +853,9 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 8.dp, end = laneInset, bottom = 24.dp),
+            // Отступ фиксирован: карточки никогда не сдвигаются вбок и не
+            // «дышат» при прокрутке. Шкала слева цен не перекрывает.
+            contentPadding = PaddingValues(top = 8.dp, end = 0.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             item(key = "header") {
@@ -1370,8 +1361,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
             segments = scrubberSegments,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 4.dp),
-            onActiveChange = { scrubberVisible = it }
+                .padding(end = 4.dp)
         )
 
         // Возврат в начало длинного каталога.
@@ -1444,7 +1434,96 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
 }
 
 /**
- * Диалог настроек: версия сборки, OTA, скроллер и живой фон.
+ * Каркас любого окна на экране: компактная плоская карточка ArenaDesign
+ * в `androidx.compose.ui.window.Dialog` вместо системного AlertDialog.
+ *
+ * У системного диалога — огромная нижняя полоса кнопок и лишние отступы,
+ * у нашего — строгая технологичная плашка: рамка 1.dp по цвету границы,
+ * углы ArenaDesign.Shape без «двойного» скругления системной подложки
+ * (она отключена через `usePlatformDefaultWidth = false`).
+ */
+@Composable
+private fun ArenaDialogFrame(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        // Окно диалога отдаётся нам целиком: без системных полей ширины
+        // и с собственной плоской карточкой ровно по центру экрана.
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 18.dp, vertical = 32.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                // Порядок важен: клип + заливка + рамка, затем внутренние поля.
+                modifier = modifier
+                    .fillMaxWidth()
+                    .clip(ArenaDesign.Shape)
+                    .background(ArenaDesign.Surface)
+                    .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                content = content
+            )
+        }
+    }
+}
+
+/**
+ * Шапка окна: слева заголовок, справа квадратная кнопка `[ × ]` 28.dp.
+ * Заменяет нижнюю полосу «Закрыть» — окно закрывается из любого места.
+ */
+@Composable
+private fun ArenaDialogHeader(
+    title: String,
+    onClose: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(28.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            color = ArenaDesign.TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (trailing != null) {
+            trailing()
+            Spacer(Modifier.width(6.dp))
+        }
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(ArenaDesign.Shape)
+                .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+                .clickable(onClick = onClose),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "×",
+                color = ArenaDesign.TextMuted,
+                fontSize = 15.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+        }
+    }
+}
+
+/**
+ * Плоский диалог настроек на каркасе [ArenaDialogFrame]: компактная шапка
+ * с крестиком вместо нижней полосы кнопок.
  *
  * Четыре блока в стиле ArenaDesign:
  *  1. «Обновления» — автопроверка APK и ручная кнопка «Проверить сейчас»;
@@ -1465,19 +1544,11 @@ private fun SettingsDialog(
     onCheckNow: () -> Unit
 ) {
     if (!visible) return
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ArenaDesign.Surface,
-        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Настройки",
-                    color = ArenaDesign.TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f)
-                )
+    ArenaDialogFrame(onDismiss = onDismiss) {
+        ArenaDialogHeader(
+            title = "Настройки",
+            onClose = onDismiss,
+            trailing = {
                 Text(
                     text = "v${BuildConfig.VERSION_NAME}",
                     color = ArenaDesign.TextMuted,
@@ -1485,14 +1556,14 @@ private fun SettingsDialog(
                     fontFamily = ArenaDesign.Mono
                 )
             }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+        )
+        Spacer(Modifier.height(6.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
                 Text(
                     text = "Версия ${BuildConfig.VERSION_NAME} · сборка #${BuildConfig.VERSION_CODE}",
                     color = ArenaDesign.TextMuted,
@@ -1584,20 +1655,8 @@ private fun SettingsDialog(
                     )
                 }
             }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    text = "Закрыть",
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 12.sp,
-                    fontFamily = ArenaDesign.Mono
-                )
-            }
         }
-    )
-}
+    }
 
 /** Блок настроек: моноширинный заголовок с волосяной линией под ним. */
 @Composable
@@ -1605,7 +1664,7 @@ private fun SettingsSection(
     title: String,
     content: @Composable () -> Unit
 ) {
-    Column(modifier = Modifier.padding(top = 14.dp)) {
+    Column(modifier = Modifier.padding(top = 9.dp)) {
         Text(
             text = title,
             color = ArenaDesign.Accent,
@@ -1621,7 +1680,7 @@ private fun SettingsSection(
                 .height(1.dp)
                 .background(ArenaDesign.Divider)
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(2.dp))
         content()
     }
 }
@@ -1755,7 +1814,7 @@ private fun ScrubberStyleList(
                     ArenaDesign.Shape
                 )
                 .clickable { onPick(style) }
-                .padding(horizontal = 8.dp, vertical = 5.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -1875,7 +1934,7 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -1923,84 +1982,63 @@ private fun OtaUpdateDialog(
     onDisable: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ArenaDesign.Surface,
-        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
-        title = {
-            Text(
-                text = "Доступно обновление (сборка #${info.buildCode})",
-                color = ArenaDesign.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                val notes = info.releaseNotes
-                    .lineSequence()
-                    .filterNot { it.startsWith("BUILD_CODE:") }
-                    .joinToString("\n")
-                    .trim()
-                Text(
-                    text = notes.ifBlank { "Прямая загрузка APK для Android 8.0+." },
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 10.sp,
-                    maxLines = 6,
-                    overflow = TextOverflow.Ellipsis
-                )
+    ArenaDialogFrame(onDismiss = onDismiss) {
+        ArenaDialogHeader(
+            title = "Доступно обновление (сборка #${info.buildCode})",
+            onClose = onDismiss
+        )
+        Spacer(Modifier.height(6.dp))
+        val notes = info.releaseNotes
+            .lineSequence()
+            .filterNot { it.startsWith("BUILD_CODE:") }
+            .joinToString("\n")
+            .trim()
+        Text(
+            text = notes.ifBlank { "Прямая загрузка APK для Android 8.0+." },
+            color = ArenaDesign.TextMuted,
+            fontSize = 10.sp,
+            maxLines = 6,
+            overflow = TextOverflow.Ellipsis
+        )
 
-                if (installing) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Загрузка ${(progress * 100).toInt()}%",
-                        color = ArenaDesign.Accent,
-                        fontSize = 10.sp,
-                        fontFamily = ArenaDesign.Mono
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = progress,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp),
-                        color = ArenaDesign.Accent,
-                        trackColor = ArenaDesign.Border
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onUpdate, enabled = !installing) {
-                Text(
-                    text = if (installing) "Загрузка…" else "Обновить",
-                    color = ArenaDesign.Accent,
-                    fontSize = 12.sp,
-                    fontFamily = ArenaDesign.Mono
-                )
-            }
-        },
-        dismissButton = {
-            Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = onSnooze) {
-                    Text(
-                        text = "Отложить на 24 часа",
-                        color = ArenaDesign.TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = ArenaDesign.Mono
-                    )
-                }
-                TextButton(onClick = onDisable) {
-                    Text(
-                        text = "Без обновлений",
-                        color = ArenaDesign.TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = ArenaDesign.Mono
-                    )
-                }
-            }
+        if (installing) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Загрузка ${(progress * 100).toInt()}%",
+                color = ArenaDesign.Accent,
+                fontSize = 10.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = progress,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp),
+                color = ArenaDesign.Accent,
+                trackColor = ArenaDesign.Border
+            )
         }
-    )
+
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            QuietChip(
+                text = if (installing) "Загрузка…" else "Обновить",
+                active = !installing,
+                onClick = { if (!installing) onUpdate() }
+            )
+            QuietChip(
+                text = "Отложить 24 ч",
+                active = false,
+                onClick = onSnooze
+            )
+            QuietChip(
+                text = "Без обновлений",
+                active = false,
+                onClick = onDisable
+            )
+        }
+    }
 }
 
 /**
@@ -2227,27 +2265,18 @@ private fun GroupPickerDialog(
     var newGroupName by remember { mutableStateOf("") }
     var newGroupParent by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ArenaDesign.Surface,
-        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
-        title = {
-            Text(
-                text = "Категория для: ${current.subGroupName}",
-                color = ArenaDesign.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 400.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+    ArenaDialogFrame(onDismiss = onDismiss) {
+        ArenaDialogHeader(
+            title = "Категория: ${current.subGroupName}",
+            onClose = onDismiss
+        )
+        Spacer(Modifier.height(4.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 400.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
                 // Пользовательские ветки «Группа -> Подгруппа».
                 tree.groups.forEach { node ->
                     val isCurrentGroup = node.name.equals(current.customGroup.orEmpty(), true)
@@ -2388,40 +2417,34 @@ private fun GroupPickerDialog(
                         )
                     }
                 } else {
-                    TextButton(onClick = { newGroupMode = true }) {
-                        Text(
-                            text = "+ Новая группа",
-                            color = ArenaDesign.Accent,
-                            fontSize = 12.sp,
-                            fontFamily = ArenaDesign.Mono
-                        )
-                    }
+                    Text(
+                        text = "+ Новая группа",
+                        color = ArenaDesign.Accent,
+                        fontSize = 11.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(ArenaDesign.Shape)
+                            .clickable { newGroupMode = true }
+                            .padding(horizontal = 8.dp, vertical = 7.dp)
+                    )
                 }
 
                 Spacer(Modifier.height(2.dp))
-                TextButton(onClick = { onPick(current, null, null) }) {
-                    Text(
-                        text = "Авто (сбросить ручную)",
-                        color = ArenaDesign.Gold,
-                        fontSize = 12.sp,
-                        fontFamily = ArenaDesign.Mono
-                    )
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
                 Text(
-                    text = "Закрыть",
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 12.sp,
-                    fontFamily = ArenaDesign.Mono
+                    text = "Авто (сбросить ручную)",
+                    color = ArenaDesign.Gold,
+                    fontSize = 11.sp,
+                    fontFamily = ArenaDesign.Mono,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(ArenaDesign.Shape)
+                        .clickable { onPick(current, null, null) }
+                        .padding(horizontal = 8.dp, vertical = 7.dp)
                 )
             }
         }
-    )
-}
+    }
 
 /**
  * Менеджер групп: создание групп/подгрупп, просмотр дерева и встроенных
@@ -2445,25 +2468,15 @@ private fun GroupManagerDialog(
     var confirmDeleteAll by remember { mutableStateOf(false) }
     var confirmResetAll by remember { mutableStateOf(false) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ArenaDesign.Surface,
-        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
-        title = {
-            Text(
-                text = "Группы каталога",
-                color = ArenaDesign.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 430.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+    ArenaDialogFrame(onDismiss = onDismiss) {
+        ArenaDialogHeader(title = "Группы каталога", onClose = onDismiss)
+        Spacer(Modifier.height(4.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 430.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
                 // ---------- Создание ----------
                 Text(
                     text = "НОВАЯ ГРУППА / ПОДГРУППА",
@@ -2719,20 +2732,8 @@ private fun GroupManagerDialog(
                         )
                     }
                 }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    text = "Закрыть",
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 12.sp,
-                    fontFamily = ArenaDesign.Mono
-                )
-            }
         }
-    )
+    }
 }
 
 @Composable
@@ -2752,6 +2753,14 @@ private fun HeaderStat(label: String, value: Int, valueColor: Color = ArenaDesig
     }
 }
 
+/**
+ * Компактная кнопка-фильтр каталога: «Все», «%», «NEW», «Архив».
+ *
+ * Своя рамка вместо Material `FilterChip`: тот подмешивает в активное
+ * состояние `secondaryContainer` из M3, и по экрану расползался
+ * розово-лиловый оттенок. Здесь только цвета ArenaDesign — акцентная
+ * рамка и лёгкая акцентная подложка у выбранного, тихий контур у прочих.
+ */
 @Composable
 private fun CompactChip(
     text: String,
@@ -2759,21 +2768,33 @@ private fun CompactChip(
     onClick: () -> Unit,
     mono: Boolean = false
 ) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = {
-            Text(
-                text = text,
-                fontSize = 11.sp,
-                fontFamily = if (mono) ArenaDesign.Mono else FontFamily.Default,
-                maxLines = 1
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(ArenaDesign.Shape)
+            .background(
+                if (selected) ArenaDesign.Accent.copy(alpha = 0.16f)
+                else ArenaDesign.SurfaceTranslucent
             )
-        },
-        shape = ArenaDesign.Shape,
-        colors = FilterChipDefaults.filterChipColors(),
-        modifier = Modifier.height(32.dp)
-    )
+            .border(
+                BorderStroke(
+                    1.dp,
+                    if (selected) ArenaDesign.Accent else ArenaDesign.Border
+                ),
+                ArenaDesign.Shape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = if (selected) ArenaDesign.Accent else ArenaDesign.TextPrimary,
+            fontSize = 11.sp,
+            fontFamily = if (mono) ArenaDesign.Mono else FontFamily.Default,
+            maxLines = 1
+        )
+    }
 }
 
 /**
