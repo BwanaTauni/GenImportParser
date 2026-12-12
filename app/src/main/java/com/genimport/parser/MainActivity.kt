@@ -18,9 +18,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -38,12 +41,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -130,6 +137,7 @@ private class RowActions(
     val onShowFull: (Product) -> Unit = {},
     val onDismissFull: () -> Unit = {},
     val onLongPress: (Product) -> Unit = {},
+    val onSelectGroup: (Product) -> Unit = {},
     val onFavorite: (Product) -> Unit,
     val onArchive: (Product) -> Unit,
     val onRestore: (Product) -> Unit,
@@ -440,17 +448,12 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     var expandedSubGroups by remember { mutableStateOf(emptySet<String>()) }
     var fullKey by remember { mutableStateOf<String?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(ParseProgress()) }
-    var status by remember { mutableStateOf("База загружается…") }
+    var groupDialogFor by remember { mutableStateOf<Product?>(null) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { CatalogStorage.load(context) }
         products = loaded
-        status = if (loaded.isEmpty()) {
-            "База пуста — нажмите «Обновить»"
-        } else {
-            "Товаров в базе: ${loaded.size}"
-        }
+        EventLog.log(LogKind.INFO, "[БАЗА]", "Загружено позиций: ${loaded.size}")
     }
 
     // Клавиатура закрыта — снимаем фокус, чтобы список не прыгал наверх.
@@ -477,20 +480,107 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    fun archiveItem(item: Product) {
+        EventLog.log(LogKind.ARCHIVE, "[АРХИВ]", item.subGroupName, item.title)
+        applyStorage { CatalogStorage.setArchived(context, item.url, true) }
+    }
+
+    fun restoreItem(item: Product) {
+        EventLog.log(LogKind.RESTORE, "[ВОССТ]", item.title, "возвращено из архива")
+        applyStorage { CatalogStorage.setArchived(context, item.url, false) }
+    }
+
+    fun dismissNewItem(item: Product) {
+        EventLog.log(LogKind.ARCHIVE, "[НОВИНКИ]", item.subGroupName, "убрано из списка новых")
+        applyStorage { CatalogStorage.dismissNew(context, item.url) }
+    }
+
+    fun favoriteItem(item: Product) {
+        if (item.isFavorite) {
+            EventLog.log(LogKind.INFO, "[ИЗБР]", item.subGroupName, "убрано из избранного")
+        } else {
+            EventLog.log(LogKind.FAVORITE, "[ИЗБР]", item.subGroupName, "в избранное")
+        }
+        applyStorage { CatalogStorage.toggleFavorite(context, item.url) }
+    }
+
+    /**
+     * Единый набор действий строки: метка, раскрытие полного текста,
+     * избранное, архив/восстановление, снятие новинки и смена группы
+     * долгим нажатием. Настройки строки зависят только от товара и фильтра.
+     */
+    fun rowActionsFor(product: Product, archiveMode: Boolean, indent: Dp = 0.dp): RowActions =
+        RowActions(
+            indent = indent,
+            tag = rowTagFor(product, archiveMode),
+            fullOpen = fullKey == product.url,
+            newMode = filter == CatalogFilter.NEW,
+            onTap = { item -> openUrl(context, item.url) },
+            onShowFull = { item -> fullKey = item.url },
+            onDismissFull = { fullKey = null },
+            onLongPress = { item -> dismissNewItem(item) },
+            onSelectGroup = { item -> groupDialogFor = item },
+            onFavorite = { item -> favoriteItem(item) },
+            onArchive = { item -> archiveItem(item) },
+            onRestore = { item -> restoreItem(item) },
+            onDismissNew = { item -> dismissNewItem(item) }
+        )
+
     fun refreshCatalog() {
         if (isRefreshing) return
         scope.launch {
             isRefreshing = true
-            status = "Обновление каталога…"
-            progress = ParseProgress(message = status)
+            EventLog.log(LogKind.INFO, "[ПАРСЕР]", "Обновление каталога…")
+            val previousUrls = products.map { it.url }.toSet()
             try {
-                val result = ParserEngine.refreshCatalog(context) { state ->
-                    scope.launch(Dispatchers.Main.immediate) { progress = state }
-                }
+                val result = ParserEngine.refreshCatalog(context) { }
                 products = result
-                status = progress.message.ifBlank { "Готово: товаров ${result.size}" }
+
+                // Новинки этого запуска — позиции, которых не было до обновления.
+                val freshItems = result.filter { it.url !in previousUrls }
+                freshItems.take(10).forEach { item ->
+                    EventLog.log(LogKind.NEW_ITEM, "[НОВИНКА]", item.subGroupName, item.title)
+                }
+                if (freshItems.size > 10) {
+                    EventLog.log(
+                        LogKind.NEW_ITEM,
+                        "[НОВИНКА]",
+                        "…ещё ${freshItems.size - 10}",
+                        "новых позиций в каталоге"
+                    )
+                }
+
+                val priceDrops = result.filter { it.priceDropFlag && !it.isArchived }
+                priceDrops.take(10).forEach { item ->
+                    EventLog.log(
+                        LogKind.PRICE_DROP,
+                        "[СКИДКА]",
+                        item.subGroupName,
+                        "-${item.discountPercent}% (${formatPrice(item.currentPrice)})"
+                    )
+                }
+                if (priceDrops.size > 10) {
+                    EventLog.log(
+                        LogKind.PRICE_DROP,
+                        "[СКИДКА]",
+                        "…ещё ${priceDrops.size - 10}",
+                        "позиций подешевели"
+                    )
+                }
+
+                EventLog.log(
+                    LogKind.INFO,
+                    "[ПАРСЕР]",
+                    "Готово",
+                    "всего ${result.size}, новинок ${freshItems.size}"
+                )
             } catch (e: Exception) {
-                status = "Ошибка обновления: ${e.message.orEmpty()}"
+                EventLog.log(
+                    LogKind.INFO,
+                    "[ПАРСЕР]",
+                    "Ошибка обновления",
+                    e.message.orEmpty()
+                )
             } finally {
                 isRefreshing = false
             }
@@ -582,12 +672,14 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                         maxLines = 1
                     )
                     Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = "Всего: ${products.size} · Скидки: $discountCount · Новые: $newCount",
                         color = ArenaDesign.TextMuted,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                         fontFamily = ArenaDesign.Mono,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -629,7 +721,17 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                             .width(84.dp)
                             .height(36.dp)
                             .arenaCard()
-                            .clickable { exportCatalogCsv(context, products) },
+                            .clickable {
+                                val exportedName = exportCatalogCsv(context, products)
+                                if (exportedName != null) {
+                                    EventLog.log(
+                                        LogKind.EXPORT,
+                                        "[CSV]",
+                                        exportedName,
+                                        "экспортировано ${products.size} поз."
+                                    )
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -642,18 +744,11 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 }
             }
 
-            item(key = "status") {
-                Text(
-                    text = if (isRefreshing) {
-                        progress.message.ifBlank { "Обновление…" }
-                    } else {
-                        status
-                    },
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp)
+            item(key = "console") {
+                EventConsole(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp)
                 )
             }
 
@@ -818,28 +913,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     CompactProductRow(
                         product = product,
                         archiveMode = false,
-                        actions = RowActions(
-                            tag = rowTagFor(product, false),
-                            fullOpen = fullKey == product.url,
-                            newMode = filter == CatalogFilter.NEW,
-                            onTap = { openUrl(context, it.url) },
-                            onShowFull = { item -> fullKey = item.url },
-                            onDismissFull = { fullKey = null },
-                            onLongPress = { item ->
-                                applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                            },
-                            onFavorite = { item ->
-                                applyStorage { CatalogStorage.toggleFavorite(context, item.url) }
-                            },
-                            onArchive = { item ->
-                                applyStorage { CatalogStorage.setArchived(context, item.url, true) }
-                            },
-                            onRestore = { },
-                            onDismissNew = { item ->
-                                applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                                status = "Убрано из «Новых»: ${item.subGroupName}"
-                            }
-                        )
+                        actions = rowActionsFor(product, archiveMode = false)
                     )
                 }
             }
@@ -869,12 +943,12 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                             }
                         },
                         onArchive = {
+                            EventLog.log(LogKind.ARCHIVE, "[АРХИВ]", group, "вся группа")
                             applyStorage { CatalogStorage.setGroupArchived(context, group, true) }
-                            status = "Группа «$group» отправлена в архив"
                         },
                         onRestore = {
+                            EventLog.log(LogKind.RESTORE, "[ВОССТ]", group, "возвращено из архива")
                             applyStorage { CatalogStorage.setGroupArchived(context, group, false) }
-                            status = "Группа «$group» восстановлена"
                         }
                     )
                 }
@@ -891,30 +965,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                                 CompactProductRow(
                                     product = singleItem,
                                     archiveMode = archiveMode,
-                                    actions = RowActions(
-                                        tag = rowTagFor(singleItem, archiveMode),
-                                        fullOpen = fullKey == singleItem.url,
-                                        newMode = filter == CatalogFilter.NEW,
-                                        onTap = { openUrl(context, it.url) },
-                                        onShowFull = { item -> fullKey = item.url },
-                                        onDismissFull = { fullKey = null },
-                                        onLongPress = { item ->
-                                            applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                                        },
-                                        onFavorite = { item ->
-                                            applyStorage { CatalogStorage.toggleFavorite(context, item.url) }
-                                        },
-                                        onArchive = { item ->
-                                            applyStorage { CatalogStorage.setArchived(context, item.url, true) }
-                                        },
-                                        onRestore = { item ->
-                                            applyStorage { CatalogStorage.setArchived(context, item.url, false) }
-                                        },
-                                        onDismissNew = { item ->
-                                            applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                                            status = "Убрано из «Новых»: ${item.subGroupName}"
-                                        }
-                                    )
+                                    actions = rowActionsFor(singleItem, archiveMode)
                                 )
                             }
                         } else {
@@ -939,22 +990,37 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                                     onShowFull = { fullKey = subFullKey },
                                     onDismissFull = { fullKey = null },
                                     onArchive = {
+                                        EventLog.log(
+                                            LogKind.ARCHIVE,
+                                            "[АРХИВ]",
+                                            subName,
+                                            "подгруппа (${sortedSub.size} поз.)"
+                                        )
                                         applyStorage {
                                             CatalogStorage.setSubGroupArchived(context, group, subName, true)
                                         }
-                                        status = "Подгруппа «$subName» отправлена в архив"
                                     },
                                     onRestore = {
+                                        EventLog.log(
+                                            LogKind.RESTORE,
+                                            "[ВОССТ]",
+                                            subName,
+                                            "возвращено из архива"
+                                        )
                                         applyStorage {
                                             CatalogStorage.setSubGroupArchived(context, group, subName, false)
                                         }
-                                        status = "Подгруппа «$subName» восстановлена"
                                     },
                                     onDismissNew = {
+                                        EventLog.log(
+                                            LogKind.ARCHIVE,
+                                            "[НОВИНКИ]",
+                                            subName,
+                                            "убрано из списка новых"
+                                        )
                                         applyStorage {
                                             CatalogStorage.dismissSubGroupNew(context, group, subName)
                                         }
-                                        status = "Убрано из «Новых»: $subName"
                                     }
                                 )
                             }
@@ -966,31 +1032,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                                     CompactProductRow(
                                         product = product,
                                         archiveMode = archiveMode,
-                                        actions = RowActions(
-                                            indent = 18.dp,
-                                            tag = rowTagFor(product, archiveMode),
-                                            fullOpen = fullKey == product.url,
-                                            newMode = filter == CatalogFilter.NEW,
-                                            onTap = { openUrl(context, it.url) },
-                                            onShowFull = { item -> fullKey = item.url },
-                                            onDismissFull = { fullKey = null },
-                                            onLongPress = { item ->
-                                                applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                                            },
-                                            onFavorite = { item ->
-                                                applyStorage { CatalogStorage.toggleFavorite(context, item.url) }
-                                            },
-                                            onArchive = { item ->
-                                                applyStorage { CatalogStorage.setArchived(context, item.url, true) }
-                                            },
-                                            onRestore = { item ->
-                                                applyStorage { CatalogStorage.setArchived(context, item.url, false) }
-                                            },
-                                            onDismissNew = { item ->
-                                                applyStorage { CatalogStorage.dismissNew(context, item.url) }
-                                                status = "Убрано из «Новых»: ${item.subGroupName}"
-                                            }
-                                        )
+                                        actions = rowActionsFor(product, archiveMode, indent = 18.dp)
                                     )
                                 }
                             }
@@ -999,7 +1041,97 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
                 }
             }
         }
+
+        // Компактный диалог ручной категории: открывается долгим нажатием на товар.
+        GroupPickerDialog(
+            product = groupDialogFor,
+            onDismiss = { groupDialogFor = null },
+            onPick = { item, group ->
+                EventLog.log(
+                    LogKind.MOVE,
+                    "[КАТЕГ]",
+                    item.subGroupName,
+                    "-> " + (group ?: "Авто (сброс ручной)")
+                )
+                groupDialogFor = null
+                applyStorage { CatalogStorage.setCustomGroup(context, item.url, group) }
+            }
+        )
     }
+}
+
+/**
+ * Диалог ручной смены категории: все группы автокаталогизатора плюс
+ * сброс на автоматическую раскладку. Оформление в стиле ArenaDesign:
+ * непрозрачный фон, тонкая рамка, моноширинный шрифт.
+ */
+@Composable
+private fun GroupPickerDialog(
+    product: Product?,
+    onDismiss: () -> Unit,
+    onPick: (Product, String?) -> Unit
+) {
+    val current = product ?: return
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaDesign.Surface,
+        modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
+        title = {
+            Text(
+                text = "Категория для: ${current.subGroupName}",
+                color = ArenaDesign.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                AutoCategorizer.ALL_GROUPS.forEach { group ->
+                    val active = group == current.groupName
+                    Text(
+                        text = group,
+                        color = if (active) ArenaDesign.Accent else ArenaDesign.TextPrimary,
+                        fontSize = 12.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(ArenaDesign.Shape)
+                            .clickable { onPick(current, group) }
+                            .padding(horizontal = 8.dp, vertical = 9.dp)
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                TextButton(onClick = { onPick(current, null) }) {
+                    Text(
+                        text = "Авто (сбросить ручную)",
+                        color = ArenaDesign.Gold,
+                        fontSize = 12.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Отмена",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 12.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
+        }
+    )
 }
 
 @Composable
@@ -1277,6 +1409,7 @@ private fun SubGroupRow(
     Spacer(Modifier.height(0.dp))
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CompactProductRow(product: Product, archiveMode: Boolean, actions: RowActions) {
     // Отсутствующий товар остаётся в списке, но строка приглушается.
@@ -1306,7 +1439,10 @@ private fun CompactProductRow(product: Product, archiveMode: Boolean, actions: R
                 .fillMaxWidth()
                 .height(54.dp)
                 .arenaCard()
-                .clickable { actions.onTap(product) }
+                .combinedClickable(
+                    onClick = { actions.onTap(product) },
+                    onLongClick = { actions.onSelectGroup(product) }
+                )
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1471,8 +1607,9 @@ private fun openUrl(context: Context, url: String) {
 /**
  * Экспорт CSV в Downloads. API 29+ — MediaStore.Downloads с IS_PENDING;
  * API 26–28 — попытка MediaStore.Files и безопасный откат на каталог приложения.
+ * Возвращает имя файла, чтобы экран записал событие в консоль, или null при ошибке.
  */
-private fun exportCatalogCsv(context: Context, products: List<Product>) {
+private fun exportCatalogCsv(context: Context, products: List<Product>): String? {
     val content = "\uFEFF" + buildCsv(products)
     val fileName = "genimport_catalog_" +
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date()) + ".csv"
@@ -1493,6 +1630,7 @@ private fun exportCatalogCsv(context: Context, products: List<Product>) {
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
             Toast.makeText(context, "CSV сохранён: $fileName", Toast.LENGTH_LONG).show()
+            return fileName
         } else {
             val directory = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: context.filesDir
@@ -1508,8 +1646,10 @@ private fun exportCatalogCsv(context: Context, products: List<Product>) {
             } catch (ignored: Exception) {
             }
             Toast.makeText(context, "CSV сохранён: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+            return fileName
         }
     } catch (e: Exception) {
         Toast.makeText(context, "Ошибка экспорта: ${e.message.orEmpty()}", Toast.LENGTH_LONG).show()
+        return null
     }
 }

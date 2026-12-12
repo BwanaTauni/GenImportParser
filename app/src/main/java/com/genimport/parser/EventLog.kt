@@ -1,0 +1,254 @@
+package com.genimport.parser
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Тип события консоли: задаёт цвет префикса строки. */
+enum class LogKind {
+    INFO,
+    ARCHIVE,
+    RESTORE,
+    FAVORITE,
+    NEW_ITEM,
+    PRICE_DROP,
+    MOVE,
+    EXPORT
+}
+
+/** Одна запись журнала событий. */
+data class LogEntry(
+    val id: Long,
+    val timestamp: String,
+    val prefix: String,
+    val subject: String,
+    val detail: String,
+    val kind: LogKind
+)
+
+/**
+ * Реактивный журнал событий приложения: кольцевой буфер на 50 записей.
+ * Свежие записи добавляются в конец списка — в консоли они снизу,
+ * поэтому последние три события всегда видны в свёрнутом виде.
+ */
+object EventLog {
+
+    const val MAX_ENTRIES = 50
+
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale("ru", "RU"))
+
+    private var nextId = 0L
+
+    /** Единственный источник правды: Compose перерисовывается сам. */
+    val entries = mutableStateListOf<LogEntry>()
+
+    /** Добавляет событие и подрезает список до [MAX_ENTRIES] записей. */
+    fun log(kind: LogKind, prefix: String, subject: String, detail: String = ""): LogEntry {
+        val entry = LogEntry(
+            id = ++nextId,
+            timestamp = timeFormat.format(Date()),
+            prefix = prefix,
+            subject = subject,
+            detail = detail,
+            kind = kind
+        )
+        entries.add(entry)
+        while (entries.size > MAX_ENTRIES) {
+            entries.removeAt(0)
+        }
+        return entry
+    }
+
+    /** Полная очистка журнала. */
+    fun clear() {
+        entries.clear()
+    }
+
+    /** Сколько записей хранится сейчас (для диагностики). */
+    val size: Int get() = entries.size
+}
+
+/** Цвет префикса по типу события. */
+private fun LogKind.color(): Color = when (this) {
+    LogKind.INFO -> ArenaDesign.TextMuted
+    LogKind.ARCHIVE -> ArenaDesign.Success
+    LogKind.RESTORE -> ArenaDesign.Accent
+    LogKind.FAVORITE -> ArenaDesign.Gold
+    LogKind.NEW_ITEM -> ArenaDesign.Success
+    LogKind.PRICE_DROP -> ArenaDesign.Danger
+    LogKind.MOVE -> ArenaDesign.Accent
+    LogKind.EXPORT -> ArenaDesign.Gold
+}
+
+/**
+ * Терминальная консоль событий.
+ * Свёрнуто — 3 строки (54.dp) с затуханием старых записей вверх,
+ * развёрнуто — 12 строк (210.dp) с прокруткой и автоскроллом к свежему.
+ */
+@Composable
+fun EventConsole(modifier: Modifier = Modifier) {
+    var expanded by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val entries = EventLog.entries
+
+    // В свёрнутом виде держим на экране последние три записи.
+    val visible = if (entries.size <= 3) entries.toList() else entries.takeLast(3)
+
+    LaunchedEffect(expanded, entries.size) {
+        if (expanded && entries.isNotEmpty()) {
+            listState.scrollToItem(entries.lastIndex)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .arenaCard()
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (expanded) 202.dp else 46.dp)
+        ) {
+            if (expanded) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(end = 28.dp, top = 2.dp, bottom = 2.dp),
+                    verticalArrangement = Arrangement.Bottom
+                ) {
+                    items(entries, key = { it.id }) { entry ->
+                        LogLine(entry = entry, alpha = 1f)
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.Bottom
+                ) {
+                    val alphas = listOf(0.45f, 0.75f, 1.0f)
+                    visible.forEachIndexed { index, entry ->
+                        val alpha = if (visible.size == 3) alphas[index] else alphas[alphas.lastIndex - (visible.size - 1 - index)]
+                        LogLine(entry = entry, alpha = alpha)
+                    }
+                }
+            }
+
+            // Стрелка разворота в правом нижнем углу.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .width(26.dp)
+                    .height(24.dp)
+                    .clickable { expanded = !expanded },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (expanded) "▴" else "▾",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 11.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Одна строка консоли: время, цветной префикс, выделенный субъект и хвост.
+ * Высота фиксированная, чтобы свёрнутый блок ровно держал три строки.
+ */
+@Composable
+private fun LogLine(entry: LogEntry, alpha: Float) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(15.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = entry.timestamp,
+            color = ArenaDesign.TextMuted.copy(alpha = 0.65f * alpha),
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono,
+            maxLines = 1
+        )
+        Text(
+            text = " ",
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono
+        )
+        Text(
+            text = entry.prefix,
+            color = entry.kind.color().copy(alpha = alpha),
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Text(
+            text = " ",
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono
+        )
+        Text(
+            text = entry.subject,
+            color = ArenaDesign.TextPrimary.copy(alpha = alpha),
+            fontSize = 10.sp,
+            fontFamily = ArenaDesign.Mono,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        if (entry.detail.isNotBlank()) {
+            Text(
+                text = " ",
+                fontSize = 10.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+            Text(
+                text = entry.detail,
+                color = ArenaDesign.TextMuted.copy(alpha = alpha),
+                fontSize = 10.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}

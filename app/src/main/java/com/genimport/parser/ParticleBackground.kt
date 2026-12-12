@@ -127,7 +127,9 @@ private const val SHAKE_THRESHOLD = 6.5f
  * Калибровка «антигравитации»: сырой акселерометр содержит постоянные 9.8 м/с²,
  * поэтому базовый вектор (baseX, baseY) запоминается при первом событии и при
  * каждом ON_RESUME. Для дрейфа используется только отклонение raw - base,
- * а база мягко догоняет сырые показания low-pass фильтром 0.985 / 0.015.
+ * а база мягко догоняет сырые показания low-pass фильтром 0.992 / 0.008.
+ * Более медленный фильтр держит наклон дольше, поэтому поток частиц
+ * от наклона телефона ощущается заметнее.
  */
 private class SensorDrift {
     @Volatile
@@ -164,8 +166,8 @@ private class SensorDrift {
             baseY = y
             calibrated = true
         } else {
-            baseX = baseX * 0.985f + x * 0.015f
-            baseY = baseY * 0.985f + y * 0.015f
+            baseX = baseX * 0.992f + x * 0.008f
+            baseY = baseY * 0.992f + y * 0.008f
         }
         tiltX = x - baseX
         tiltY = y - baseY
@@ -198,6 +200,9 @@ private class ParticleField(
         var y: Float,
         var vx: Float,
         var vy: Float,
+        /** Индивидуальная крейсерская скорость: 8..24 px/сек. */
+        val baseVx: Float,
+        val baseVy: Float,
         val radius: Float,
         val depth: Float,
         val alpha: Float,
@@ -211,6 +216,12 @@ private class ParticleField(
     private var width = 0f
     private var height = 0f
 
+    /**
+     * Размер полотна меняется без масштабирования координат: при выезде
+     * клавиатуры высота уменьшается, а частицы остаются на своих местах —
+     * никакого прыжка фона. Те, что оказались ниже новой границы, мягко
+     * подтягиваются внутрь в update(), без телепортации.
+     */
     fun ensureSize(newWidth: Float, newHeight: Float) {
         if (newWidth <= 0f || newHeight <= 0f) return
         if (dots.isEmpty()) {
@@ -221,12 +232,19 @@ private class ParticleField(
                 val radius = minRadiusPx + depth * (maxRadiusPx - minRadiusPx)
                 val spanX = (newWidth - 2f * radius).coerceAtLeast(1f)
                 val spanY = (newHeight - 2f * radius).coerceAtLeast(1f)
+                // Случайный угол и разная скорость: 8..24 px/сек, глубина даёт параллакс.
+                val angle = random.nextFloat() * 6.2831853f
+                val speed = 8f + random.nextFloat() * 16f
+                val baseVx = cos(angle) * speed * (0.55f + depth * 0.65f)
+                val baseVy = sin(angle) * speed * (0.55f + depth * 0.65f)
                 dots.add(
                     Dot(
                         x = radius + random.nextFloat() * spanX,
                         y = radius + random.nextFloat() * spanY,
-                        vx = (random.nextFloat() - 0.5f) * 8f,
-                        vy = (random.nextFloat() - 0.5f) * 8f,
+                        vx = baseVx,
+                        vy = baseVy,
+                        baseVx = baseVx,
+                        baseVy = baseVy,
                         radius = radius,
                         depth = depth,
                         alpha = 0.16f + depth * 0.46f,
@@ -238,18 +256,8 @@ private class ParticleField(
             }
             return
         }
-        if (newWidth != width || newHeight != height) {
-            val scaleX = if (width > 0f) newWidth / width else 1f
-            val scaleY = if (height > 0f) newHeight / height else 1f
-            for (dot in dots) {
-                val maxX = (newWidth - dot.radius).coerceAtLeast(dot.radius)
-                val maxY = (newHeight - dot.radius).coerceAtLeast(dot.radius)
-                dot.x = (dot.x * scaleX).coerceIn(dot.radius, maxX)
-                dot.y = (dot.y * scaleY).coerceIn(dot.radius, maxY)
-            }
-            width = newWidth
-            height = newHeight
-        }
+        width = newWidth
+        height = newHeight
     }
 
     fun update(
@@ -267,15 +275,22 @@ private class ParticleField(
         for (dot in dots) {
             val parallax = 0.35f + dot.depth * 1.15f
 
-            // Легкое хаотичное броуновское покачивание в разные стороны.
-            val brownianX = sin(phase * dot.freqX + dot.seed).toFloat()
-            val brownianY = cos(phase * dot.freqY + dot.seed * 1.7).toFloat()
-            dot.vx += brownianX * 9f * parallax * dt
-            dot.vy += brownianY * 9f * parallax * dt
+            // Крейсерское плавание: скорость мягко возвращается к индивидуальной
+            // базовой (baseVx, baseVy) — частица не замирает и не дрожит на месте.
+            dot.vx += (dot.baseVx - dot.vx) * (2.4f * dt).coerceAtMost(1f)
+            dot.vy += (dot.baseVy - dot.vy) * (2.4f * dt).coerceAtMost(1f)
+
+            // Плавное искривление траектории: медленная синусоида с малым весом,
+            // поэтому путь получается дугой, а не пилой.
+            val bendX = sin(phase * dot.freqX + dot.seed).toFloat()
+            val bendY = cos(phase * dot.freqY + dot.seed * 1.7).toFloat()
+            dot.vx += bendX * 5.5f * parallax * dt
+            dot.vy += bendY * 5.5f * parallax * dt
 
             // Только отклонение от откалиброванной базы, без постоянной гравитации.
-            dot.vx += driftX * parallax * dt * 14f
-            dot.vy += driftY * parallax * dt * 14f
+            // Чувствительность к наклону усилена: 34f вместо 14f.
+            dot.vx += driftX * parallax * dt * 34f
+            dot.vy += driftY * parallax * dt * 34f
 
             if (impulse > 0f) {
                 val dx = dot.x - centerX
@@ -297,28 +312,38 @@ private class ParticleField(
                 }
             }
 
-            val damping = 1f - (1.1f * dt).coerceAtMost(0.6f)
+            val damping = 1f - (0.35f * dt).coerceAtMost(0.4f)
             dot.vx *= damping
             dot.vy *= damping
             dot.x += dot.vx * dt
             dot.y += dot.vy * dt
 
-            // Упругое отражение: частица остаётся строго внутри экрана.
+            // Упругое отражение от стенок: частица всегда остаётся внутри экрана.
             val maxX = (width - dot.radius).coerceAtLeast(dot.radius)
             val maxY = (height - dot.radius).coerceAtLeast(dot.radius)
             if (dot.x < dot.radius) {
                 dot.x = dot.radius
-                dot.vx = -dot.vx * 0.85f
+                dot.vx = -dot.vx * 0.9f
             } else if (dot.x > maxX) {
                 dot.x = maxX
-                dot.vx = -dot.vx * 0.85f
+                dot.vx = -dot.vx * 0.9f
             }
             if (dot.y < dot.radius) {
                 dot.y = dot.radius
-                dot.vy = -dot.vy * 0.85f
+                dot.vy = -dot.vy * 0.9f
             } else if (dot.y > maxY) {
                 dot.y = maxY
-                dot.vy = -dot.vy * 0.85f
+                dot.vy = -dot.vy * 0.9f
+            }
+
+            // Если граница уехала вверх (появилась клавиатура) и частица осталась
+            // за пределами полотна — возвращаем её внутрь мягко, за ~0.3 сек.
+            if (dot.y > height + dot.radius) {
+                dot.y += (maxY - dot.y) * (9f * dt).coerceAtMost(1f)
+                dot.vy -= abs(dot.vy) * (1.6f * dt).coerceAtMost(0.5f)
+            }
+            if (dot.x > width + dot.radius) {
+                dot.x += (maxX - dot.x) * (9f * dt).coerceAtMost(1f)
             }
         }
     }
