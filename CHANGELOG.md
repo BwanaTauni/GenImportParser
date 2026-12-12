@@ -76,7 +76,17 @@
    сегментированный выбор видимости шкалы и тактильные вибро/звук.
 4. «Фон и экран» — `Switch` живого фона `AppSettings.particlesEnabled`.
 
-### 6. Частицы с выключателем
+### 6. Сборка: три правки компилятора
+
+- Возвращены потерянные при переписывании импорты делегатов
+  `androidx.compose.runtime.getValue` / `setValue` — без них все `var … by
+  remember { mutableStateOf(…) }` падали с «has no method getValue».
+- В выноске множитель приведён к `Float`: `calloutH / 2f` → `calloutH * 0.5f`;
+  устранена неоднозначность перегрузок `times`.
+- `12.dp.toPx()` в Composable-скоупе выноски обёрнут в `with(density) { … }`:
+  `toPx()` доступен только внутри `Density`/`DrawScope`.
+
+### 7. Частицы с выключателем
 
 - `ParticleBackground` при `particlesEnabled == false` не создаёт ни сенсор,
   ни цикл кадров: рисуется ровный фон темы, нагрузка — 0%.

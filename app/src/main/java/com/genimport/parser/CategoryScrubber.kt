@@ -37,6 +37,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -481,8 +483,9 @@ fun CategoryScrubber(
                 val pointerPx = topInset + lensFraction.coerceIn(0f, 1f) * laneH
                 val stagePx = laneH / RailHeightFraction
                 val calloutH = calloutHeightPx.toFloat()
-                val maxTopPx = (stagePx - calloutH - 12.dp.toPx()).coerceAtLeast(0f)
-                val topPx = (pointerPx - calloutH / 2f).coerceIn(0f, maxTopPx)
+                val maxTopPx = (stagePx - calloutH - with(density) { 12.dp.toPx() })
+                    .coerceAtLeast(0f)
+                val topPx = (pointerPx - calloutH * 0.5f).coerceIn(0f, maxTopPx)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
