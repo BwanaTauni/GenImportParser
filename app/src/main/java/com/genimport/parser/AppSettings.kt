@@ -7,6 +7,70 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 /**
+ * Цветовой стиль приложения. Порядок объявления — порядок в меню
+ * настроек и в переключателе тем; [label] — человекочитаемое имя плитки.
+ */
+enum class AppThemeStyle(val label: String) {
+    /** Классическая тёмно-синяя схема GenImport. */
+    CYBER_BLUE("Кибер-синий"),
+
+    /** Строгий графитово-серый стиль как на Arena.ai. */
+    ARENA_GRAY("Арена-графит"),
+
+    /** Глубокий угольно-чёрный OLED без лишнего свечения. */
+    OBSIDIAN_DARK("Обсидиан OLED"),
+
+    /** Тёмный киберпанк с неоновой подсветкой рамок и частиц. */
+    NEON_VIOLET("Неон-фиолет");
+}
+
+/**
+ * Стиль скроллера-карты категорий. Все семь режимов перенесены из
+ * визуального прототипа `scrubber_demo.html`; [label] и [hint] —
+ * строка в меню настроек.
+ */
+enum class ScrubberStyle(
+    val label: String,
+    val hint: String,
+    /** Линза-курсор отдельно от пальца (без зажатия) — для демо-прототипов. */
+    val showsIdleLens: Boolean = true
+) {
+    /** Б · Radar Rail — тонкая ось, веер из трёх категорий у пальца. */
+    RADAR_RAIL("Б · Радар", "веер у пальца, остальные точки"),
+
+    /** А · Compact Tags — все категории подписаны, волна расширения. */
+    COMPACT_TAGS("А · Метки", "все подписи и волна 4→10"),
+
+    /** В · Glass Capsule Map — стеклянная мини-карта с полосками товаров. */
+    GLASS_CAPSULE("В · Стекло", "полоски товаров, окно экрана"),
+
+    /** Г · Fan + Strips — веер из Б поверх полосок товаров из В. */
+    FAN_STRIPS("Г · Веер+полоски", "веер и плотность товаров"),
+
+    /** Д · Bar Map — шипы слева от оси, счётчики справа. */
+    BAR_MAP("Д · Бар-карта", "шипы и счётчики позиций"),
+
+    /** Е · Minimal Track — горизонтальный трек под шапкой. */
+    MINIMAL_TRACK("Е · Минимал", "тонкий трек без подписей", false),
+
+    /** Ж · Index Panel — панель-индекс с переходом по тапу. */
+    INDEX_PANEL("Ж · Индекс", "строки категорий и тап");
+}
+
+/**
+ * Когда шкала категорий видна на экране. В режиме [ON_SCROLL] список в покое
+ * занимает всю ширину, а полоса справа проявляется на прокрутке и драге —
+ * под неё плавно уезжает end-отступ списка.
+ */
+enum class ScrubberVisibility(val label: String, val hint: String) {
+    /** Шкала проявляется при прокрутке и гаснет через секунду после остановки. */
+    ON_SCROLL("При прокрутке", "в покое список во всю ширину"),
+
+    /** Шкала закреплена справа постоянно. */
+    ALWAYS("Всегда", "полоса закреплена справа");
+}
+
+/**
  * Настройки приложения: реактивный объект поверх SharedPreferences.
  *
  * Каждое поле — `mutableStateOf`, поэтому Compose перерисовывает экран
@@ -18,7 +82,11 @@ import androidx.compose.runtime.setValue
  *                       (снимается пунктом «Без обновлений» в диалоге OTA);
  *  - `otaSnoozeUntil` — момент, до которого OTA молчит («Отложить на 24 часа»);
  *  - `hapticEnabled`  — виброотклик скроллера категорий;
- *  - `soundEnabled`   — тихий механический щелчок скроллера.
+ *  - `soundEnabled`   — тихий механический щелчок скроллера;
+ *  - `themeStyle`     — цветовая тема (палитра + акценты + частицы);
+ *  - `scrubberStyle`  — один из семи стилей скроллера-карты;
+ *  - `scrubberVisibility` — когда шкала видна: при прокрутке или всегда;
+ *  - `particlesEnabled` — живой фон с частицами (false — статичный фон).
  */
 object AppSettings {
 
@@ -32,8 +100,21 @@ object AppSettings {
     private const val KEY_OTA_SNOOZE_UNTIL = "ota_snooze_until"
     private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
     private const val KEY_SOUND_ENABLED = "sound_enabled"
+    private const val KEY_THEME_STYLE = "theme_style"
+    private const val KEY_SCRUBBER_STYLE = "scrubber_style"
+    private const val KEY_SCRUBBER_VISIBILITY = "scrubber_visibility"
+    private const val KEY_PARTICLES_ENABLED = "particles_enabled"
 
     private var prefs: SharedPreferences? = null
+
+    /** Тема по умолчанию для новых установок. */
+    val DefaultTheme: AppThemeStyle = AppThemeStyle.CYBER_BLUE
+
+    /** Скроллер по умолчанию: выбранный в прототипе «Б · Radar Rail». */
+    val DefaultScrubber: ScrubberStyle = ScrubberStyle.RADAR_RAIL
+
+    /** Видимость шкалы по умолчанию: список в покое занимает всю ширину. */
+    val DefaultScrubberVisibility: ScrubberVisibility = ScrubberVisibility.ON_SCROLL
 
     /** Проверять обновления при запуске парсинга. По умолчанию включено. */
     var otaEnabled by mutableStateOf(true)
@@ -51,6 +132,22 @@ object AppSettings {
     var soundEnabled by mutableStateOf(false)
         private set
 
+    /** Цветовая тема интерфейса и частиц. */
+    var themeStyle by mutableStateOf(DefaultTheme)
+        private set
+
+    /** Стиль скроллера-карты категорий. */
+    var scrubberStyle by mutableStateOf(DefaultScrubber)
+        private set
+
+    /** Когда шкала категорий видна: на прокрутке или постоянно. */
+    var scrubberVisibility by mutableStateOf(DefaultScrubberVisibility)
+        private set
+
+    /** Живой фон с частицами. По умолчанию включён; false — статичный фон. */
+    var particlesEnabled by mutableStateOf(true)
+        private set
+
     /**
      * Читает сохранённые значения. Вызывается один раз при старте экрана;
      * повторный вызов безопасен — настройки просто перечитываются.
@@ -63,7 +160,18 @@ object AppSettings {
         otaSnoozeUntil = store.getLong(KEY_OTA_SNOOZE_UNTIL, 0L)
         hapticEnabled = store.getBoolean(KEY_HAPTIC_ENABLED, false)
         soundEnabled = store.getBoolean(KEY_SOUND_ENABLED, false)
+        themeStyle = enumOf(store.getString(KEY_THEME_STYLE, null), DefaultTheme)
+        scrubberStyle = enumOf(store.getString(KEY_SCRUBBER_STYLE, null), DefaultScrubber)
+        scrubberVisibility = enumOf(
+            store.getString(KEY_SCRUBBER_VISIBILITY, null),
+            DefaultScrubberVisibility
+        )
+        particlesEnabled = store.getBoolean(KEY_PARTICLES_ENABLED, true)
     }
+
+    /** Строка из хранилища → элемент enum; неизвестное имя даёт [fallback]. */
+    private inline fun <reified T : Enum<T>> enumOf(value: String?, fallback: T): T =
+        enumValues<T>().firstOrNull { it.name == value } ?: fallback
 
     /**
      * Автопроверка обновлений: вкл/выкл (шестерёнка и «Без обновлений»).
@@ -115,6 +223,30 @@ object AppSettings {
     fun enableSound(enabled: Boolean) {
         soundEnabled = enabled
         prefs?.edit()?.putBoolean(KEY_SOUND_ENABLED, enabled)?.apply()
+    }
+
+    /** Цветовая тема: перекрашивает фон, карточки, рамки, акценты и частицы. */
+    fun setThemeStyle(style: AppThemeStyle) {
+        themeStyle = style
+        prefs?.edit()?.putString(KEY_THEME_STYLE, style.name)?.apply()
+    }
+
+    /** Стиль скроллера-карты категорий. */
+    fun setScrubberStyle(style: ScrubberStyle) {
+        scrubberStyle = style
+        prefs?.edit()?.putString(KEY_SCRUBBER_STYLE, style.name)?.apply()
+    }
+
+    /** Видимость шкалы категорий: на прокрутке или постоянно. */
+    fun setScrubberVisibility(mode: ScrubberVisibility) {
+        scrubberVisibility = mode
+        prefs?.edit()?.putString(KEY_SCRUBBER_VISIBILITY, mode.name)?.apply()
+    }
+
+    /** Живой фон с частицами; false — анимация и сенсор не запускаются. */
+    fun setParticlesEnabled(enabled: Boolean) {
+        particlesEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_PARTICLES_ENABLED, enabled)?.apply()
     }
 
     /**

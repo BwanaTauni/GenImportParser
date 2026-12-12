@@ -42,52 +42,206 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
+ * Одна цветовая палитра темы. Все поля — цвета и готовые кисти:
+ * палитра вычисляется из [AppSettings.themeStyle] и перекрашивает всё
+ * приложение мгновенно, потому что чтение идёт в композиции.
+ */
+data class ArenaPalette(
+    val background: Color,
+    val surface: Color,
+    val border: Color,
+    val divider: Color,
+    val accent: Color,
+    val accentSecondary: Color,
+    val accentContainer: Color,
+    val textPrimary: Color,
+    val textMuted: Color,
+    val gold: Color,
+    /**
+     * Сила неонового свечения: 0 — обычный режим, >0 — мягкий ореол вокруг
+     * рамок карточек и частиц (тема NEON_VIOLET).
+     */
+    val glow: Float
+)
+
+/**
  * Дизайн-система Arena.ai Tech-Minimalism: графитово-синий фон,
  * полупрозрачные карточки, техническая рамка 1.dp, строгие углы 4.dp.
+ *
+ * Все цвета — `get() = palette.…`, где [palette] читает реактивную
+ * [AppSettings.themeStyle]. Благодаря этому достаточно поменять тему в
+ * настройках, и Compose сам перерисует фон, карточки, рамки и акценты.
  */
 object ArenaDesign {
-    val Background = Color(0xFF0B0E14)
-    val Surface = Color(0xFF131822)
+
+    val Background: Color get() = palette.background
+    val Surface: Color get() = palette.surface
     const val SurfaceAlpha = 0.88f
     val SurfaceTranslucent: Color get() = Surface.copy(alpha = SurfaceAlpha)
-    val Border = Color(0xFF1E293B)
-    val Divider = Color(0xFF1B2431)
-    val Accent = Color(0xFF38BDF8)
+    val Border: Color get() = palette.border
+    val Divider: Color get() = palette.divider
+    val Accent: Color get() = palette.accent
+    val AccentSecondary: Color get() = palette.accentSecondary
     val Success = Color(0xFF10B981)
     val Danger = Color(0xFFEF4444)
-    val Gold = Color(0xFFFBBF24)
-    val TextPrimary = Color(0xFFE2E8F0)
-    val TextMuted = Color(0xFF94A3B8)
+    val Gold: Color get() = palette.gold
+    val TextPrimary: Color get() = palette.textPrimary
+    val TextMuted: Color get() = palette.textMuted
+
+    /** Непрозрачность свечения текущей темы: 0 — без ореола. */
+    val Glow: Float get() = palette.glow
 
     /** Цены, проценты скидок и счётчики — строго моноширинным. */
     val Mono = FontFamily.Monospace
     val Shape = RoundedCornerShape(4.dp)
-    val Hairline = BorderStroke(1.dp, Border)
+    val Hairline: BorderStroke get() = BorderStroke(1.dp, Border)
+
+    /**
+     * Палитра текущей темы. Читает `AppSettings.themeStyle`, значит любая
+     * композиция, вызвавшая это свойство, подписывается на смену темы.
+     */
+    val palette: ArenaPalette
+        get() = paletteFor(AppSettings.themeStyle)
+
+    /**
+     * Палитра произвольной темы, не меняя текущую: нужна плиткам-превью
+     * в настройках, где рядом показываются образцы всех четырёх схем.
+     */
+    fun paletteFor(style: AppThemeStyle): ArenaPalette = when (style) {
+        AppThemeStyle.CYBER_BLUE -> CyberBluePalette
+        AppThemeStyle.ARENA_GRAY -> ArenaGrayPalette
+        AppThemeStyle.OBSIDIAN_DARK -> ObsidianDarkPalette
+        AppThemeStyle.NEON_VIOLET -> NeonVioletPalette
+    }
+
+    /** Классическая тёмно-синяя палитра GenImport. */
+    private val CyberBluePalette = ArenaPalette(
+        background = Color(0xFF0B0E14),
+        surface = Color(0xFF131822),
+        border = Color(0xFF1E293B),
+        divider = Color(0xFF1B2431),
+        accent = Color(0xFF38BDF8),
+        accentSecondary = Color(0xFF7DD3FC),
+        accentContainer = Color(0xFF123044),
+        textPrimary = Color(0xFFE2E8F0),
+        textMuted = Color(0xFF94A3B8),
+        gold = Color(0xFFFBBF24),
+        glow = 0f
+    )
+
+    /** Строгий графитово-серый стиль как на Arena.ai: платина и янтарь. */
+    private val ArenaGrayPalette = ArenaPalette(
+        background = Color(0xFF121316),
+        surface = Color(0xFF1B1D22),
+        border = Color(0xFF2A2D34),
+        divider = Color(0xFF24272E),
+        accent = Color(0xFFE2E8F0),
+        accentSecondary = Color(0xFFF59E0B),
+        accentContainer = Color(0xFF2B2E36),
+        textPrimary = Color(0xFFF1F5F9),
+        textMuted = Color(0xFF9CA3AF),
+        gold = Color(0xFFF59E0B),
+        glow = 0f
+    )
+
+    /** Глубокий угольно-чёрный OLED: холодная сталь на почти чёрном. */
+    private val ObsidianDarkPalette = ArenaPalette(
+        background = Color(0xFF050507),
+        surface = Color(0xFF0E1015),
+        border = Color(0xFF1C2028),
+        divider = Color(0xFF171A21),
+        accent = Color(0xFF94A3B8),
+        accentSecondary = Color(0xFFCBD5E1),
+        accentContainer = Color(0xFF1A2029),
+        textPrimary = Color(0xFFE5E7EB),
+        textMuted = Color(0xFF7A8598),
+        gold = Color(0xFFEAB308),
+        glow = 0f
+    )
+
+    /** Тёмный киберпанк: фиолетовый неон и мягкий ореол на рамках частиц. */
+    private val NeonVioletPalette = ArenaPalette(
+        background = Color(0xFF090612),
+        surface = Color(0xFF130D24),
+        border = Color(0xFF2E2148),
+        divider = Color(0xFF241A3A),
+        accent = Color(0xFFC084FC),
+        accentSecondary = Color(0xFFA855F7),
+        accentContainer = Color(0xFF2B1B4A),
+        textPrimary = Color(0xFFEDE9FE),
+        textMuted = Color(0xFFA99BC7),
+        gold = Color(0xFFFBBF24),
+        glow = 1f
+    )
 }
 
-val ArenaDarkColors = darkColorScheme(
+/**
+ * Цветовая схема Material 3, посчитанная от текущей палитры.
+ * Использовать в композиции как значение, а не как константу:
+ * `MaterialTheme(colorScheme = ArenaDesign.materialColors())`.
+ */
+fun ArenaMaterialColors() = darkColorScheme(
     primary = ArenaDesign.Accent,
     onPrimary = ArenaDesign.Background,
-    primaryContainer = Color(0xFF123044),
-    onPrimaryContainer = Color(0xFFBDE9FF),
-    secondary = Color(0xFF7DD3FC),
+    primaryContainer = ArenaDesign.palette.accentContainer,
+    onPrimaryContainer = ArenaDesign.TextPrimary,
+    secondary = ArenaDesign.AccentSecondary,
     onSecondary = ArenaDesign.Background,
     background = ArenaDesign.Background,
     onBackground = ArenaDesign.TextPrimary,
     surface = ArenaDesign.Surface,
     onSurface = ArenaDesign.TextPrimary,
-    surfaceVariant = Color(0xFF18202C),
+    surfaceVariant = ArenaDesign.Surface,
     onSurfaceVariant = ArenaDesign.TextMuted,
     outline = ArenaDesign.Border,
     error = ArenaDesign.Danger,
     onError = Color.White
 )
 
-/** Полупрозрачная карточка: частицы фона мягко просвечивают сквозь неё. */
-fun Modifier.arenaCard(): Modifier = this
-    .clip(ArenaDesign.Shape)
-    .background(ArenaDesign.SurfaceTranslucent)
-    .border(ArenaDesign.Hairline, ArenaDesign.Shape)
+/**
+ * @deprecated Статичная схема эпохи v1.3 — в новом коде используйте
+ * [ArenaMaterialColors]: она следует за выбранной темой.
+ */
+@Deprecated("Используйте ArenaMaterialColors(): схема следует за темой")
+val ArenaDarkColors = darkColorScheme(
+    primary = Color(0xFF38BDF8),
+    onPrimary = Color(0xFF0B0E14),
+    primaryContainer = Color(0xFF123044),
+    onPrimaryContainer = Color(0xFFBDE9FF),
+    secondary = Color(0xFF7DD3FC),
+    onSecondary = Color(0xFF0B0E14),
+    background = Color(0xFF0B0E14),
+    onBackground = Color(0xFFE2E8F0),
+    surface = Color(0xFF131822),
+    onSurface = Color(0xFFE2E8F0),
+    surfaceVariant = Color(0xFF18202C),
+    onSurfaceVariant = Color(0xFF94A3B8),
+    outline = Color(0xFF1E293B),
+    error = Color(0xFFEF4444),
+    onError = Color.White
+)
+
+/**
+ * Полупрозрачная карточка: частицы фона мягко просвечивают сквозь неё.
+ * В темах со свечением к контуру добавляется мягкий неоновый ореол.
+ */
+fun Modifier.arenaCard(): Modifier {
+    val glow = ArenaDesign.Glow
+    val cardModifier = this
+        .clip(ArenaDesign.Shape)
+        .background(ArenaDesign.SurfaceTranslucent)
+    return if (glow > 0f) {
+        // Двойная рамка: внешняя — полупрозрачный акцент, внутренняя — обычная.
+        cardModifier
+            .border(
+                BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.45f * glow)),
+                ArenaDesign.Shape
+            )
+            .border(ArenaDesign.Hairline, ArenaDesign.Shape)
+    } else {
+        cardModifier.border(ArenaDesign.Hairline, ArenaDesign.Shape)
+    }
+}
 
 /**
  * Координаты касания/скролла, передаваемые фону из корневого контейнера.
@@ -337,6 +491,8 @@ private class ParticleField(
     }
 
     fun draw(scope: DrawScope, linkDistance: Float, lineStroke: Float, phase: Double) {
+        val accent = ArenaDesign.Accent
+        val glow = ArenaDesign.Glow
         val maxDistanceSquared = linkDistance * linkDistance
         for (i in dots.indices) {
             val a = dots[i]
@@ -349,7 +505,7 @@ private class ParticleField(
                     val strength = 1f - sqrt(distanceSquared) / linkDistance
                     val alpha = (strength * 0.26f * (a.depth + b.depth) / 2f).coerceIn(0f, 0.32f)
                     scope.drawLine(
-                        color = ArenaDesign.Accent.copy(alpha = alpha),
+                        color = accent.copy(alpha = alpha),
                         start = Offset(a.x, a.y),
                         end = Offset(b.x, b.y),
                         strokeWidth = lineStroke
@@ -359,8 +515,21 @@ private class ParticleField(
         }
         for (dot in dots) {
             val twinkle = 0.86f + 0.14f * sin(phase * 0.9 + dot.x.toDouble() * 0.013).toFloat()
+            // Неоновая тема: мягкий ореол вокруг частицы (две полупрозрачные окружности).
+            if (glow > 0f) {
+                scope.drawCircle(
+                    color = accent.copy(alpha = (dot.alpha * twinkle * 0.14f * glow).coerceIn(0f, 1f)),
+                    radius = dot.radius * 2.8f,
+                    center = Offset(dot.x, dot.y)
+                )
+                scope.drawCircle(
+                    color = accent.copy(alpha = (dot.alpha * twinkle * 0.22f * glow).coerceIn(0f, 1f)),
+                    radius = dot.radius * 1.7f,
+                    center = Offset(dot.x, dot.y)
+                )
+            }
             scope.drawCircle(
-                color = ArenaDesign.Accent.copy(alpha = (dot.alpha * twinkle).coerceIn(0f, 1f)),
+                color = accent.copy(alpha = (dot.alpha * twinkle).coerceIn(0f, 1f)),
                 radius = dot.radius,
                 center = Offset(dot.x, dot.y)
             )
@@ -382,6 +551,10 @@ private fun Context.findLifecycleOwner(): LifecycleOwner? {
  * тороидальный перенос через края, параллакс и реакция на касание. Подписка на
  * TYPE_ACCELEROMETER через DisposableEffect + LifecycleEventObserver:
  * ON_RESUME — перекалибровка и register, ON_PAUSE — unregister.
+ *
+ * При `AppSettings.particlesEnabled == false` композиция не создаёт ни
+ * сенсор, ни цикл кадров, ни частицы: рисуется только ровный фон темы,
+ * поэтому батарея не тратится совсем.
  */
 @Composable
 fun ParticleBackground(
@@ -396,6 +569,14 @@ fun ParticleBackground(
     val touchRadiusPx = with(density) { 140.dp.toPx() }
     val minRadiusPx = with(density) { 2.2.dp.toPx() }
     val maxRadiusPx = with(density) { 5.2.dp.toPx() }
+
+    // Статичный режим: только чистый фон темы, ноль работы в кадре.
+    if (!AppSettings.particlesEnabled) {
+        Canvas(modifier = modifier) {
+            drawRect(color = ArenaDesign.Background)
+        }
+        return
+    }
 
     val field = remember(particleCount, minRadiusPx, maxRadiusPx) {
         ParticleField(particleCount, minRadiusPx, maxRadiusPx)

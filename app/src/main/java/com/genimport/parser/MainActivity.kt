@@ -14,6 +14,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -45,6 +47,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
@@ -210,9 +213,34 @@ private fun discountRange(products: List<Product>): String {
     }
 }
 
-/** Сколько Lazy-элементов занимает один технический уровень (3-й уровень). */
+/**
+ * Сколько Lazy-элементов отрисует [renderTechnicalLevel]: ровно по одному
+ * item на подгруппу вещества. Одиночный товар — `single-…`, два и более —
+ * одна свёрнутая строка `sub-…` со счётчиком и ценой; дозировки внутри неё
+ * раскрываются локальным state и новых позиций списка не занимают, поэтому
+ * `subProducts.size` здесь не подходит.
+ */
 private fun technicalRowCount(products: List<Product>): Int =
     products.groupBy { it.subGroupName.ifBlank { AutoCategorizer.GROUP_OTHER } }.size
+
+/**
+ * Короткая подпись группы для шкалы. У десяти встроенных групп подписи
+ * закреплены вручную — шкала узкая (88.dp), длинные имена в веере не
+ * помещаются; пользовательские группы дают первые восемь символов имени.
+ */
+private fun scrubberShortName(group: String): String = when (group) {
+    AutoCategorizer.GROUP_GLP1 -> "GLP-1"
+    AutoCategorizer.GROUP_REGEN -> "Пептиды"
+    AutoCategorizer.GROUP_NOOTROPES -> "Ноотропы"
+    AutoCategorizer.GROUP_SARMS -> "SARMs"
+    AutoCategorizer.GROUP_THYROID -> "Т3/Т4"
+    AutoCategorizer.GROUP_PDE5 -> "PDE-5"
+    AutoCategorizer.GROUP_MITO -> "Мито"
+    AutoCategorizer.GROUP_AMINO -> "Амино"
+    AutoCategorizer.GROUP_ADAPTOGENS -> "Адаптог."
+    AutoCategorizer.GROUP_OTHER -> "Прочее"
+    else -> group.take(8)
+}
 
 /** Время первого обнаружения товара во вкладке «Новые». */
 private fun formatSeenAt(timestamp: Long): String {
@@ -417,15 +445,9 @@ class MainActivity : ComponentActivity() {
         // диалог не должен всплывать заново, пока сутки не истекли.
         savedInstanceState?.getLong(KEY_OTA_SNOOZE, 0L)?.let { AppSettings.restoreOtaSnooze(it) }
         setContent {
-            MaterialTheme(
-                colorScheme = ArenaDarkColors.copy(
-                    secondaryContainer = ArenaDesign.Accent.copy(alpha = 0.16f),
-                    onSecondaryContainer = ArenaDesign.Accent,
-                    surface = ArenaDesign.Surface,
-                    surfaceVariant = ArenaDesign.Surface,
-                    outline = ArenaDesign.Border
-                )
-            ) {
+            // Схема считается от текущей палитры: смена темы в настройках
+            // мгновенно перекрашивает диалоги, поля и переключатели.
+            MaterialTheme(colorScheme = ArenaMaterialColors()) {
                 val touchState = rememberParticleTouchState()
                 Box(
                     modifier = Modifier
@@ -482,6 +504,15 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     var otaProgress by remember { mutableStateOf(0f) }
     var otaInstalling by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    // Шкала категорий активна (скролл/драг или режим «Всегда»): список
+    // уезжает влево плавно, чтобы цены не оказались под подписями.
+    var scrubberVisible by remember { mutableStateOf(false) }
+    val laneInset by animateDpAsState(
+        targetValue = if (scrubberVisible) CategoryScrubberLaneWidth else 10.dp,
+        animationSpec = tween(durationMillis = 240),
+        label = "scrubberLaneInset"
+    )
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { CatalogStorage.load(context) }
@@ -733,53 +764,76 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
     }
 
     /**
-     * Lazy-индексы верхних групп для скраббера. Порядок элементов обязан
-     * совпадать с LazyColumn ниже: 6 служебных строк (шапка, кнопки,
-     * консоль, поиск, чипы, сортировка), строка «пусто», блок избранного,
-     * затем на каждую группу — отбивка (кроме первой), заголовок и её тело.
+     * Сегменты шкалы категорий. Индекс считается тем же проходом, что и
+     * DSL-блок LazyColumn ниже, поэтому [CategorySegment.firstLazyIndex]
+     * строго указывает на заголовок группы `group-…`:
+     *
+     *  1. шесть служебных строк — шапка, кнопки, консоль, поиск, чипы, сортировка;
+     *  2. строка «пусто», если показывать нечего;
+     *  3. блок избранного — подпись `favorites-header` и `fav-…` по товару;
+     *  4. на каждую видимую группу — отбивка `gap-…` (кроме первой) и заголовок
+     *     `group-…`; в развёрнутой группе — заголовок каждой именованной
+     *     подкатегории `subcat-…` и техуровень: ровно одна строка на подгруппу
+     *     вещества (одиночный товар — `single-…`, два и более — свёрнутая
+     *     `sub-…`, а не по строке на дозировку); пустая пользовательская
+     *     группа добавляет строку `empty-group-…`.
      */
     val scrubberSegments: List<CategorySegment> = run {
         val segments = ArrayList<CategorySegment>()
+        // Служебный блок: шапка, кнопки, консоль, поиск, чипы, сортировка.
         var lazyIndex = 6
-        if (visible.isEmpty() && favorites.isEmpty()) lazyIndex += 1
-        if (favorites.isNotEmpty()) lazyIndex += 1 + favorites.size
+
+        if (visible.isEmpty() && favorites.isEmpty()) {
+            lazyIndex += 1 // item(key = "empty")
+        }
+        if (favorites.isNotEmpty()) {
+            lazyIndex += 1 // favorites-header
+            lazyIndex += favorites.size // fav-… по товару
+        }
+
         var firstGroup = true
-        visibleGroupNames.forEach { group ->
+        groupOrder.forEach { group ->
             val groupProducts = grouped[group].orEmpty()
             val isEmptyCustom = groupProducts.isEmpty() &&
                 treeGroupNames.any { name -> name == group }
             if (groupProducts.isEmpty() && !isEmptyCustom) return@forEach
 
-            if (!firstGroup) lazyIndex += 1
+            if (!firstGroup) lazyIndex += 1 // gap-$group
             firstGroup = false
 
+            // Сегмент встаёт ровно на заголовок группы: он следующий в списке.
             segments.add(
                 CategorySegment(
                     name = group,
                     itemCount = groupProducts.size,
-                    firstLazyIndex = lazyIndex
+                    firstLazyIndex = lazyIndex,
+                    shortName = scrubberShortName(group)
                 )
             )
-            lazyIndex += 1
+            lazyIndex += 1 // group-$group
 
             if (group in collapsedGroups) return@forEach
 
             val bySub = groupProducts.groupBy { product ->
                 product.customSubCategory?.trim()?.takeIf { it.isNotEmpty() }
             }
-            bySub.filterKeys { it != null }.forEach { (subCategory, subProducts) ->
-                lazyIndex += 1
-                val childKey = "$group|${subCategory.orEmpty()}"
+            // 2-й уровень: заголовок подкатегории + её тело при развороте.
+            bySub.forEach { (subCategory, subProducts) ->
+                if (subCategory == null) return@forEach
+                lazyIndex += 1 // subcat-$group|$subCategory
+                val childKey = "$group|$subCategory"
                 if (childKey in expandedSubCategories) {
                     lazyIndex += technicalRowCount(subProducts)
                 }
             }
+            // Товары без подкатегории — сразу техуровень в теле группы.
             val ungraded = bySub[null].orEmpty()
             if (ungraded.isNotEmpty()) {
                 lazyIndex += technicalRowCount(ungraded)
             }
-            if (groupProducts.isEmpty()) {
-                lazyIndex += 1
+            // Пустая пользовательская группа: одна строка-подсказка.
+            if (groupProducts.isEmpty() && isEmptyCustom) {
+                lazyIndex += 1 // empty-group-$group
             }
         }
         segments
@@ -810,7 +864,7 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(top = 8.dp, end = laneInset, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             item(key = "header") {
@@ -1316,7 +1370,8 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
             segments = scrubberSegments,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 4.dp)
+                .padding(end = 4.dp),
+            onActiveChange = { scrubberVisible = it }
         )
 
         // Возврат в начало длинного каталога.
@@ -1389,9 +1444,19 @@ private fun GenImportParserScreen(modifier: Modifier = Modifier) {
 }
 
 /**
- * Плоский диалог настроек: версия сборки и три переключателя.
- * Каждый Switch сразу пишет в AppSettings, кнопка «Проверить сейчас»
- * запускает OTA-проверку вручную, не дожидаясь нажатия «Обновить».
+ * Диалог настроек: версия сборки, OTA, скроллер и живой фон.
+ *
+ * Четыре блока в стиле ArenaDesign:
+ *  1. «Обновления» — автопроверка APK и ручная кнопка «Проверить сейчас»;
+ *  2. «Цветовая схема» — четыре плитки [AppThemeStyle.entries], выбор в один
+ *     тап: плитка показывает свои настоящие цвета, рядом — текущая пометка;
+ *  3. «Скроллер-карта» — сегментированный выбор [ScrubberStyle.entries]
+ *     (каждый режим со своей подсказкой [ScrubberStyle.hint]), когда шкала
+ *     видна, и тактильные переключатели вибро/звука;
+ *  4. «Фон и экран» — Switch [AppSettings.particlesEnabled].
+ *
+ * Каждый элемент сразу пишет в [AppSettings]; диалог лишь отражает
+ * состояние, поэтому все изменения видны без кнопки «Сохранить».
  */
 @Composable
 private fun SettingsDialog(
@@ -1405,52 +1470,119 @@ private fun SettingsDialog(
         containerColor = ArenaDesign.Surface,
         modifier = Modifier.border(ArenaDesign.Hairline, ArenaDesign.Shape),
         title = {
-            Text(
-                text = "Настройки",
-                color = ArenaDesign.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Настройки",
+                    color = ArenaDesign.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "v${BuildConfig.VERSION_NAME}",
+                    color = ArenaDesign.TextMuted,
+                    fontSize = 9.sp,
+                    fontFamily = ArenaDesign.Mono
+                )
+            }
         },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // Версия: имя сборки и номер прогона CI.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 Text(
                     text = "Версия ${BuildConfig.VERSION_NAME} · сборка #${BuildConfig.VERSION_CODE}",
                     color = ArenaDesign.TextMuted,
                     fontSize = 10.sp,
                     fontFamily = ArenaDesign.Mono
                 )
-                Spacer(Modifier.height(10.dp))
 
-                SettingsToggleRow(
-                    title = "Проверять обновления APK",
-                    subtitle = "при нажатии «Обновить»",
-                    checked = AppSettings.otaEnabled,
-                    onCheckedChange = { AppSettings.enableOta(it) }
-                )
-                TextButton(onClick = onCheckNow) {
-                    Text(
-                        text = "Проверить сейчас",
-                        color = ArenaDesign.Accent,
-                        fontSize = 11.sp,
-                        fontFamily = ArenaDesign.Mono
+                // --- 1. Обновления -----------------------------------------
+                SettingsSection(title = "ОБНОВЛЕНИЯ") {
+                    SettingsToggleRow(
+                        title = "Проверять обновления APK",
+                        subtitle = "при нажатии «Обновить»",
+                        checked = AppSettings.otaEnabled,
+                        onCheckedChange = { AppSettings.enableOta(it) }
+                    )
+                    SettingsActionRow(
+                        title = "Проверить сейчас",
+                        subtitle = "ручной поиск новой сборки на GitHub",
+                        onClick = onCheckNow
                     )
                 }
 
-                SettingsToggleRow(
-                    title = "Виброотклик скроллера",
-                    subtitle = "лёгкий импульс на смене категории",
-                    checked = AppSettings.hapticEnabled,
-                    onCheckedChange = { AppSettings.enableHaptic(it) }
-                )
+                // --- 2. Цветовая схема -------------------------------------
+                SettingsSection(title = "ЦВЕТОВАЯ СХЕМА") {
+                    ThemeSwatchGrid(
+                        current = AppSettings.themeStyle,
+                        onPick = { AppSettings.setThemeStyle(it) }
+                    )
+                }
 
-                SettingsToggleRow(
-                    title = "Звук щелчков скроллера",
-                    subtitle = "тихий механический клац",
-                    checked = AppSettings.soundEnabled,
-                    onCheckedChange = { AppSettings.enableSound(it) }
-                )
+                // --- 3. Скроллер-карта -------------------------------------
+                SettingsSection(title = "СКРОЛЛЕР-КАРТА") {
+                    Text(
+                        text = "Стиль",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    ScrubberStyleList(
+                        current = AppSettings.scrubberStyle,
+                        onPick = { AppSettings.setScrubberStyle(it) }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Когда показывать шкалу",
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = ArenaDesign.Mono
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    SegmentedRow(
+                        options = ScrubberVisibility.entries.map { it.label },
+                        selectedIndex = ScrubberVisibility.entries
+                            .indexOf(AppSettings.scrubberVisibility),
+                        onSelect = {
+                            AppSettings.setScrubberVisibility(ScrubberVisibility.entries[it])
+                        }
+                    )
+                    Text(
+                        text = AppSettings.scrubberVisibility.hint,
+                        color = ArenaDesign.TextMuted,
+                        fontSize = 8.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    SettingsToggleRow(
+                        title = "Виброотклик скроллера",
+                        subtitle = "лёгкий импульс на смене категории",
+                        checked = AppSettings.hapticEnabled,
+                        onCheckedChange = { AppSettings.enableHaptic(it) }
+                    )
+                    SettingsToggleRow(
+                        title = "Звук щелчков скроллера",
+                        subtitle = "тихий механический клац",
+                        checked = AppSettings.soundEnabled,
+                        onCheckedChange = { AppSettings.enableSound(it) }
+                    )
+                }
+
+                // --- 4. Живой фон -------------------------------------------
+                SettingsSection(title = "ФОН И ЭКРАН") {
+                    SettingsToggleRow(
+                        title = "Живой фон",
+                        subtitle = "частицы с параллаксом; выкл — статичный фон без сенсора",
+                        checked = AppSettings.particlesEnabled,
+                        onCheckedChange = { AppSettings.setParticlesEnabled(it) }
+                    )
+                }
             }
         },
         confirmButton = {},
@@ -1465,6 +1597,271 @@ private fun SettingsDialog(
             }
         }
     )
+}
+
+/** Блок настроек: моноширинный заголовок с волосяной линией под ним. */
+@Composable
+private fun SettingsSection(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Column(modifier = Modifier.padding(top = 14.dp)) {
+        Text(
+            text = title,
+            color = ArenaDesign.Accent,
+            fontSize = 9.sp,
+            fontFamily = ArenaDesign.Mono,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp
+        )
+        Spacer(Modifier.height(2.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(ArenaDesign.Divider)
+        )
+        Spacer(Modifier.height(4.dp))
+        content()
+    }
+}
+
+/**
+ * Плитка цвета темы: настоящие цвета палитры в миниатюре — фон, карточка,
+ * акцентная полоска и две строки текста. Текущая тема помечена точкой
+ * акцента и рамкой, выбор — один тап по всей плитке.
+ */
+@Composable
+private fun ThemeSwatchGrid(
+    current: AppThemeStyle,
+    onPick: (AppThemeStyle) -> Unit
+) {
+    val entries = AppThemeStyle.entries
+    // Две колонки по две плитки: ряды фиксированы, без вложенных скроллов.
+    entries.chunked(2).forEach { rowEntries ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            rowEntries.forEach { style ->
+                ThemeSwatch(
+                    style = style,
+                    active = style == current,
+                    onPick = { onPick(style) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+/** Одна плитка-превью темы. */
+@Composable
+private fun ThemeSwatch(
+    style: AppThemeStyle,
+    active: Boolean,
+    onPick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = ArenaDesign.paletteFor(style)
+    Column(
+        modifier = modifier
+            .clip(ArenaDesign.Shape)
+            .background(palette.background)
+            .border(
+                width = 1.dp,
+                color = if (active) palette.accent else palette.border,
+                shape = ArenaDesign.Shape
+            )
+            .clickable { onPick() }
+            .padding(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.border, RoundedCornerShape(2.dp))
+            )
+            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(palette.accent)
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = if (active) "●" else "",
+                color = palette.accent,
+                fontSize = 8.sp,
+                fontFamily = ArenaDesign.Mono
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(palette.accent.copy(alpha = 0.85f))
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = style.label,
+            color = palette.textPrimary,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = "Arena · Tech-Minimalism",
+            color = palette.textMuted,
+            fontSize = 8.sp,
+            fontFamily = ArenaDesign.Mono,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Список стилей скроллера: слева подпись режима («А · Метки», «Б · Радар»,
+ * …), справа — подсказка [ScrubberStyle.hint]. Активная строка обведена
+ * акцентом, выбор — один тап по всей строке.
+ */
+@Composable
+private fun ScrubberStyleList(
+    current: ScrubberStyle,
+    onPick: (ScrubberStyle) -> Unit
+) {
+    ScrubberStyle.entries.forEach { style ->
+        val active = style == current
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 1.dp)
+                .clip(ArenaDesign.Shape)
+                .background(
+                    if (active) ArenaDesign.Accent.copy(alpha = 0.08f)
+                    else Color.Transparent
+                )
+                .border(
+                    1.dp,
+                    if (active) ArenaDesign.Accent.copy(alpha = 0.45f)
+                    else ArenaDesign.Border.copy(alpha = 0.5f),
+                    ArenaDesign.Shape
+                )
+                .clickable { onPick(style) }
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = style.label,
+                color = if (active) ArenaDesign.Accent else ArenaDesign.TextPrimary,
+                fontSize = 11.sp,
+                fontFamily = ArenaDesign.Mono,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                modifier = Modifier.width(118.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = style.hint,
+                color = ArenaDesign.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+/**
+ * Сегментированный выбор из двух-трёх вариантов: та же геометрия рамок,
+ * что у чипов каталога, поэтому он не выбивается из дизайна.
+ */
+@Composable
+private fun SegmentedRow(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        options.forEachIndexed { index, label ->
+            val active = index == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(ArenaDesign.Shape)
+                    .background(
+                        if (active) ArenaDesign.Accent.copy(alpha = 0.14f)
+                        else Color.Transparent
+                    )
+                    .border(
+                        1.dp,
+                        if (active) ArenaDesign.Accent.copy(alpha = 0.6f) else ArenaDesign.Border,
+                        ArenaDesign.Shape
+                    )
+                    .clickable { onSelect(index) }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    color = if (active) ArenaDesign.Accent else ArenaDesign.TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = ArenaDesign.Mono,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+/** Строка-действие: название, подсказка и акцентная стрелка справа. */
+@Composable
+private fun SettingsActionRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ArenaDesign.Shape)
+            .clickable { onClick() }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = ArenaDesign.Accent,
+                fontSize = 12.sp
+            )
+            Text(
+                text = subtitle,
+                color = ArenaDesign.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 2
+            )
+        }
+        Text(
+            text = "→",
+            color = ArenaDesign.Accent,
+            fontSize = 13.sp,
+            fontFamily = ArenaDesign.Mono
+        )
+    }
 }
 
 /** Строка переключателя: название, подсказка и Switch акцентного цвета. */
@@ -2440,7 +2837,9 @@ private fun GroupHeader(
             .padding(horizontal = 10.dp)
             .height(34.dp)
             .clip(ArenaDesign.Shape)
-            .background(Color(0xFF1A2434))
+            // Фон заголовка — акцентная подложка текущей темы, не фиксированный
+            // синий: при смене палитры заголовок перекрашивается вместе со всем.
+            .background(ArenaDesign.palette.accentContainer)
             .border(
                 BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.35f)),
                 ArenaDesign.Shape
