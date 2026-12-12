@@ -89,11 +89,13 @@
 ### 7. Сборка: сеттеры настроек закрыты
 
 - У четырёх свойств `AppSettings` (`themeStyle`, `scrubberStyle`,
-  `scrubberVisibility`, `particlesEnabled`) добавлен `private set`: Kotlin
-  больше не генерирует публичный `setXxx()`, который конфликтовал с
-  одноимённой функцией-сеттером (`Platform declaration clash` на JVM).
-  Запись по-прежнему идёт через `setThemeStyle(…)`, `setScrubberStyle(…)`,
-  `setScrubberVisibility(…)`, `setParticlesEnabled(…)`.
+  `scrubberVisibility`, `particlesEnabled`) сеттер закрыт `private set`.
+- Kotlin всё равно генерирует JVM-метод `setXxx()` у свойства, поэтому сами
+  сеттеры переименованы и конфликт снят окончательно:
+  `setThemeStyle` → `applyThemeStyle`, `setScrubberStyle` → `applyScrubberStyle`,
+  `setScrubberVisibility` → `applyScrubberVisibility`,
+  `setParticlesEnabled` → `applyParticlesEnabled`. Вызовы в `MainActivity.kt`
+  (блок «Цветовая схема», «Скроллер-карта» и Switch «Живой фон») обновлены.
 
 ### 8. Частицы с выключателем
 

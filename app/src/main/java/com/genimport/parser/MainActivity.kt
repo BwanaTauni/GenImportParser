@@ -1519,7 +1519,7 @@ private fun SettingsDialog(
                 SettingsSection(title = "ЦВЕТОВАЯ СХЕМА") {
                     ThemeSwatchGrid(
                         current = AppSettings.themeStyle,
-                        onPick = { AppSettings.setThemeStyle(it) }
+                        onPick = { AppSettings.applyThemeStyle(it) }
                     )
                 }
 
@@ -1534,7 +1534,7 @@ private fun SettingsDialog(
                     Spacer(Modifier.height(4.dp))
                     ScrubberStyleList(
                         current = AppSettings.scrubberStyle,
-                        onPick = { AppSettings.setScrubberStyle(it) }
+                        onPick = { AppSettings.applyScrubberStyle(it) }
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -1549,7 +1549,7 @@ private fun SettingsDialog(
                         selectedIndex = ScrubberVisibility.entries
                             .indexOf(AppSettings.scrubberVisibility),
                         onSelect = {
-                            AppSettings.setScrubberVisibility(ScrubberVisibility.entries[it])
+                            AppSettings.applyScrubberVisibility(ScrubberVisibility.entries[it])
                         }
                     )
                     Text(
@@ -1580,7 +1580,7 @@ private fun SettingsDialog(
                         title = "Живой фон",
                         subtitle = "частицы с параллаксом; выкл — статичный фон без сенсора",
                         checked = AppSettings.particlesEnabled,
-                        onCheckedChange = { AppSettings.setParticlesEnabled(it) }
+                        onCheckedChange = { AppSettings.applyParticlesEnabled(it) }
                     )
                 }
             }

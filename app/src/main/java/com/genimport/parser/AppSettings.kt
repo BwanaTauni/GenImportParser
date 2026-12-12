@@ -77,11 +77,11 @@ enum class ScrubberVisibility(val label: String, val hint: String) {
  * сразу после записи, а на диск значение попадает тем же вызовом сеттера.
  * Инициализация — [init] в `onCreate` MainActivity, до первого чтения.
  *
- * Запись снаружи идёт через `enable… / set…`-функции, а не через
+ * Запись снаружи идёт через `enable… / apply…`-функции, а не через
  * присваивание свойствам: у всех `var` сеттер закрыт `private set`.
- * Без этого Kotlin генерирует публичный `setThemeStyle()` у свойства,
- * который конфликтует с функцией `setThemeStyle(style)` — JVM видит два
- * метода с одинаковой сигнатурой (Platform declaration clash).
+ * Функции-сеттеры названы `apply…`, а не `set…`: у свойства `var themeStyle`
+ * Kotlin генерирует JVM-метод `setThemeStyle(...)`, и функция с тем же именем
+ * давала бы с ним Platform declaration clash.
  *
  * Ключи:
  *  - `otaEnabled`     — автопроверка обновлений при нажатии «Обновить»
@@ -140,28 +140,28 @@ object AppSettings {
 
     /**
      * Цветовая тема интерфейса и частиц.
-     * Публичный сеттер закрыт: запись — только через [setThemeStyle].
+     * Публичный сеттер закрыт: запись — только через [applyThemeStyle].
      */
     var themeStyle by mutableStateOf(DefaultTheme)
         private set
 
     /**
      * Стиль скроллера-карты категорий.
-     * Публичный сеттер закрыт: запись — только через [setScrubberStyle].
+     * Публичный сеттер закрыт: запись — только через [applyScrubberStyle].
      */
     var scrubberStyle by mutableStateOf(DefaultScrubber)
         private set
 
     /**
      * Когда шкала категорий видна: на прокрутке или постоянно.
-     * Публичный сеттер закрыт: запись — только через [setScrubberVisibility].
+     * Публичный сеттер закрыт: запись — только через [applyScrubberVisibility].
      */
     var scrubberVisibility by mutableStateOf(DefaultScrubberVisibility)
         private set
 
     /**
      * Живой фон с частицами. По умолчанию включён; false — статичный фон.
-     * Публичный сеттер закрыт: запись — только через [setParticlesEnabled].
+     * Публичный сеттер закрыт: запись — только через [applyParticlesEnabled].
      */
     var particlesEnabled by mutableStateOf(true)
         private set
@@ -244,25 +244,25 @@ object AppSettings {
     }
 
     /** Цветовая тема: перекрашивает фон, карточки, рамки, акценты и частицы. */
-    fun setThemeStyle(style: AppThemeStyle) {
+    fun applyThemeStyle(style: AppThemeStyle) {
         themeStyle = style
         prefs?.edit()?.putString(KEY_THEME_STYLE, style.name)?.apply()
     }
 
     /** Стиль скроллера-карты категорий. */
-    fun setScrubberStyle(style: ScrubberStyle) {
+    fun applyScrubberStyle(style: ScrubberStyle) {
         scrubberStyle = style
         prefs?.edit()?.putString(KEY_SCRUBBER_STYLE, style.name)?.apply()
     }
 
     /** Видимость шкалы категорий: на прокрутке или постоянно. */
-    fun setScrubberVisibility(mode: ScrubberVisibility) {
+    fun applyScrubberVisibility(mode: ScrubberVisibility) {
         scrubberVisibility = mode
         prefs?.edit()?.putString(KEY_SCRUBBER_VISIBILITY, mode.name)?.apply()
     }
 
     /** Живой фон с частицами; false — анимация и сенсор не запускаются. */
-    fun setParticlesEnabled(enabled: Boolean) {
+    fun applyParticlesEnabled(enabled: Boolean) {
         particlesEnabled = enabled
         prefs?.edit()?.putBoolean(KEY_PARTICLES_ENABLED, enabled)?.apply()
     }
