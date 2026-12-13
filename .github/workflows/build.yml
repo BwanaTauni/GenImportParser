@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Assemble debug APK
+    name: Assemble release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -41,20 +41,23 @@ jobs:
       - name: Verify signing keystore
         run: keytool -list -keystore app/genimport_signing.jks -storepass genimport123 | grep -q genimport
 
-      - name: Assemble debug APK
-        run: gradle assembleDebug --stacktrace
+      # Release-сборка: R8 (isMinifyEnabled) + shrinked resources.
+      # Debug-APK помечен debuggable=true, и Google Play Защита ругается
+      # на установку и OTA-обновление — поэтому в CI собираем только release.
+      - name: Assemble release APK
+        run: gradle assembleRelease --stacktrace
 
       # Копия с чистым именем: именно её прикрепляем к релизу, чтобы
       # прямая ссылка .../releases/latest/download/GenImportParser.apk
       # всегда отдавала файл без суффиксов сборки.
       - name: Copy APK with release name
-        run: cp app/build/outputs/apk/debug/app-debug.apk GenImportParser.apk
+        run: cp app/build/outputs/apk/release/app-release.apk GenImportParser.apk
 
-      - name: Upload debug APK
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
           name: GenImportParser-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: GenImportParser.apk
           if-no-files-found: error
 
       # Публикация на странице Releases: тег latest обновляется на каждом
@@ -66,7 +69,7 @@ jobs:
           name: GenImport Parser (Актуальная версия)
           body: |
             BUILD_CODE:${{ github.run_number }}
-            Прямая загрузка APK для Android 8.0+.
+            Release-сборка (R8, minify + shrink resources) для Android 8.0+.
             Подписан постоянным ключом — обновления ставятся поверх старой версии без потери базы.
           files: GenImportParser.apk
           make_latest: true

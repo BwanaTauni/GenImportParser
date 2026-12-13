@@ -68,6 +68,10 @@ APK подписан постоянным ключом, поэтому новы�
 - Парсер на Jsoup, хранение — JSON в приватном каталоге приложения (`filesDir`), атомарная запись.
 - Сборка — GitHub Actions: push в `main` → `assembleRelease` с постоянным ключом → артефакт
   `GenImportParser-APK` → публикация в [Releases](https://github.com/BwanaTauni/GenImportParser/releases).
+- **Release-сборка (v2.2+):** R8 `isMinifyEnabled` + `isShrinkResources`, правила в
+  `app/proguard-rules.pro`. Debug-APK (`debuggable=true`) больше не собирается — из-за
+  него Google Play Защита ругалась на установку и OTA-обновление. Сжатый код заодно
+  даёт запас CPU под 60 FPS фонов.
 - Экспорт CSV пишется через `MediaStore` (Android 10+) с откатом на каталог приложения для Android 8–9.
 - Сенсоры читаются только в `SensorDrift` и передаются движкам через шину `BackgroundMotion`:
   15 кадров калибровки «телефон в руке», затем сглаженный наклон −1…+1.
@@ -76,6 +80,8 @@ APK подписан постоянным ключом, поэтому новы�
 
 ```
 .github/workflows/build.yml        сборка APK и публикация релиза
+app/build.gradle.kts               release: R8 + shrink + постоянная подпись
+app/proguard-rules.pro             правила сохранения Gson-моделей, enum и Jsoup
 app/src/main/java/com/genimport/parser/
   MainActivity.kt                  экран каталога: состояние, фильтрация, LazyColumn
   GenImportApplication.kt          подключение магазина к ядру

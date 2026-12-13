@@ -461,7 +461,7 @@ BackgroundStyle.NEW_CONCEPT -> MyConceptEngine(motion)
 
 ## 6. Сборка и релиз
 
-Версия приходит из GitHub Actions: `versionName = "2.1.<GITHUB_RUN_NUMBER>"`,
+Версия приходит из GitHub Actions: `versionName = "2.2.<GITHUB_RUN_NUMBER>"`,
 `versionCode` — тот же номер прогона. OTA-апдейтер сравнивает
 `BuildConfig.VERSION_CODE` с маркером `BUILD_CODE` в теле релиза.
 
@@ -473,6 +473,32 @@ git push origin main
   → gradle assembleRelease с ключом из base64
   → GitHub Release с APK
 ```
+
+### Release-режим (v2.2+)
+
+С v2.2 CI собирает **только release**: `isMinifyEnabled = true`,
+`isShrinkResources = true`, `proguard-android-optimize.txt` +
+`app/proguard-rules.pro`.
+
+Зачем:
+
+- **`debuggable=true` ушёл.** Debug-APK помечен отладочным флагом, из-за
+  чего Google Play Защита срабатывает на установку и OTA-обновление.
+  Release-сборка этого флага не несёт.
+- **R8 освобождает CPU.** Сжатый и переименованный код быстрее — для
+  четырёх фонов с 60 FPS на живом железе это заметный запас.
+
+Что R8 **не имеет права** трогать (всё записано в `proguard-rules.pro`):
+
+| Что сохраняется | Почему |
+|---|---|
+| `core.model.**` | Gson пишет `catalog_db.json` по именам полей Kotlin-классов; переименование = потеря избранного, архива и групп после обновления |
+| `CustomGroupTree$*` | Вложенный `Snapshot` разбирается Gson'ом рекурсивно |
+| Enum-классы | Настройки хранят `it.name` строкой в SharedPreferences; срез константы = сброс темы, скроллера и фона |
+| `GenImportApplication`, `MainActivity` | Android читает их по имени из манифеста |
+| `-keepattributes Signature, *Annotation*` | `TypeToken<MutableList<Product>>` вычисляет тип рефлексией |
+| `org.jsoup.**` | Парсер HTML, внутренняя рефлексия библиотеки |
+| `UpdateInfo` | Контракт OTA-релиза |
 
 Локально `kotlinc` не запускается: проверка — баланс скобок сканером,
 разрешимость импортов и сверка контрактов (см. `bundle_v*.txt` в

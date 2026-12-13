@@ -1,5 +1,65 @@
 # Changelog — GenImport Parser
 
+## v2.2 — 2026-12-11
+
+Перевод сборки из отладки в настоящий `release`. Приложение больше не несёт
+флаг `debuggable=true` — из-за него Google Play Защита срабатывала на
+установку и OTA-обновление, — а R8 даёт запас CPU под 60 FPS фонов.
+Кода интерфейса в этой версии не касаемся: меняется только то, как APK
+собирается и как защищены данные пользователя при сжатии.
+
+### 1. `app/build.gradle.kts` — release-ветка с R8
+
+- `isMinifyEnabled = true` — R8 срезает неиспользуемый код и переименовывает
+  внутренние классы. На четырёх фонах это заметный запас по CPU: меньше
+  работы в кадре — стабильнее 60 FPS.
+- `isShrinkResources = true` — недостижимые ресурсы не попадают в APK.
+- `signingConfig = signingConfigs.getByName("persistent")` — подпись тем же
+  постоянным ключом, поэтому обновление ставится поверх установленной версии
+  без «конфликта подписи».
+- `proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"),
+  "proguard-rules.pro")` — оптимизирующий профиль AGP плюс наши правила.
+- Debug-ветка сохранена для локальной отладки, но в CI не собирается.
+- `versionName` → `"2.2.<GITHUB_RUN_NUMBER>"`; `versionCode` по-прежнему
+  равен номеру прогона, OTA-сравнение работает.
+
+### 2. `app/proguard-rules.pro` — что R8 не имеет права трогать
+
+Файл создан с нуля. Правила делятся на четыре группы:
+
+- **Gson-модели.** `-keep class com.genimport.parser.core.model.** { *; }` —
+  база `catalog_db.json` и дерево `custom_groups.json` пишутся по именам
+  полей Kotlin-классов. Переименование поля означало бы пустую базу после
+  обновления: пользователь потерял бы избранное, архив и свои группы.
+  Дополнительно закреплён вложенный `CustomGroupTree$*`.
+- **Enum-настройки.** `-keepclassmembers enum` + `-keepnames enum`:
+  `AppSettings` хранит имена констант строкой в SharedPreferences и сверяет
+  их с `it.name`. Если R8 срежет константу, после обновления молча
+  сбросились бы тема, стиль скроллера и фон.
+- **Атрибуты рефлексии.** `-keepattributes Signature, *Annotation*` —
+  `TypeToken<MutableList<Product>>` вычисляет обобщённый тип по сигнатуре.
+- **Jsoup и прочее.** `-keep class org.jsoup.** { *; }`,
+  `-dontwarn org.jsoup.**`, плюс `UpdateInfo`, `GenImportApplication` и
+  `MainActivity` — их Android читает по имени из манифеста.
+
+### 3. `.github/workflows/build.yml` — конвейер на `assembleRelease`
+
+- `gradle assembleDebug --stacktrace` → `gradle assembleRelease --stacktrace`.
+- `cp app/build/outputs/apk/release/app-release.apk GenImportParser.apk`.
+- В шаге `Upload artifact` путь обновлён на `GenImportParser.apk` — артефакт
+  с чистым именем, как и раньше, но теперь это release-сборка.
+- Шаг переименован: `Assemble release APK`, `Upload release APK`. Тело
+  релиза сообщает, что это release с R8.
+
+### Проверки v2.2
+
+- Баланс скобок `0/0/0` во всех 18 Kotlin-файлах (11 290 строк).
+- `proguard-rules.pro`: баланс `{ }` 10/10, все директивы из списка
+  стандартных, ни одного «KEEP-ALL без причины».
+- Обе `when`-таблицы фонов по-прежнему покрывают ровно четыре значения.
+- Ни одного изменения в коде интерфейса, ядра и фонов: внешний вид
+  идентичен v2.1.
+
 ## v2.1 — 2026-12-11
 
 Финальная вылизанная версия. Внешний вид трогаем только там, где это

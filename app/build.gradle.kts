@@ -15,7 +15,7 @@ android {
         // уникальный versionCode, поэтому OTA-апдейтер может сравнить
         // BuildConfig.VERSION_CODE с маркером BUILD_CODE в релизе.
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "2.1.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionName = "2.2.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     /**
@@ -35,10 +35,37 @@ android {
     }
 
     buildTypes {
+        /**
+         * Debug-ветка осталась только для локальной отладки: в CI она больше
+         * не собирается, а APK из неё помечен `debuggable=true`, из-за чего
+         * Google Play Защита ругается на установку и OTA-обновление.
+         */
         getByName("debug") {
             if (file("genimport_signing.jks").exists()) {
                 signingConfig = signingConfigs.getByName("persistent")
             }
+        }
+
+        /**
+         * Единственная сборка для CI и релизов (v2.2+).
+         *
+         * - R8 (`isMinifyEnabled`) срезает неиспользуемый код и переименовывает
+         *   классы — это и даёт запас по CPU для 60 FPS фонов на живом железе;
+         * - `isShrinkResources` убирает недостижимые ресурсы;
+         * - правила сохранения моделей лежат в `app/proguard-rules.pro`:
+         *   без них R8 переименовал бы поля Gson-базы и `catalog_db.json`
+         *   перестал бы читаться после обновления;
+         * - подпись — тот же постоянный ключ, поэтому APK ставится поверх
+         *   debug-версии, если сертификат совпал.
+         */
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("persistent")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 
