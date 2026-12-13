@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -50,10 +51,47 @@ private fun packExp(value: Float): Float = exp(value.toDouble()).toFloat()
 private fun packClamp(value: Float, low: Float, high: Float): Float = max(low, min(high, value))
 private fun packAlpha(value: Float): Float = packClamp(value, 0f, 1f)
 
-/** Подложка кадра: поверхность темы и лёгкая заливка акцентного контейнера. */
+/**
+ * Подложка кадра для двух «инженерных» фонов — «Модульного поля» и «Сети».
+ *
+ * Здесь НЕЛЬЗЯ заливать весь экран. Раньше стояло два сплошных `drawRect`:
+ * [ArenaDesign.Surface] во весь кадр и сверху `accentContainer` на 16 %.
+ * Поверхность светлее фона (0xFF131822 против 0xFF0B0E14), да ещё и акцент
+ * добавлял свою долю — в сумме полотно выходило почти вдвое светлее, чем
+ * у «Созвездий» и «Потока», которые подложку не рисуют вовсе. Отсюда
+ * ощущение «растянутого на весь экран слоя» на этих двух фонах и только
+ * на них.
+ *
+ * Вместо сплошной заливки — одно мягкое акцентное пятно по центру: даёт
+ * глубину, но не поднимает яркость краёв, поэтому фон читается как тёмный,
+ * ровно как у остальных двух шаблонов.
+ */
 private fun DrawScope.drawPackBase() {
-    drawRect(ArenaDesign.Surface)
-    drawRect(ArenaDesign.palette.accentContainer.atAlpha(0.16f))
+    val w = size.width
+    val h = size.height
+    if (w <= 0f || h <= 0f) return
+    val cx = w * 0.5f
+    val cy = h * 0.42f
+    val radius = max(w, h) * 0.62f
+    /*
+     * В миниатюре 36×24.dp пятно радиусом 0.62·max(w,h) накрывает почти всё
+     * полотно и превращается в ровную заливку. Поэтому в мелком канвасе
+     * альфу приглушаем: иначе превью будет светлее, чем живой фон, и снова
+     * даст расхождение, которое эта правка и убирает.
+     */
+    val alpha = if (min(w, h) < 60f) 0.045f else 0.10f
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                ArenaDesign.palette.accentContainer.atAlpha(alpha),
+                ArenaDesign.palette.accentContainer.atAlpha(0f)
+            ),
+            center = Offset(cx, cy),
+            radius = radius
+        ),
+        radius = radius,
+        center = Offset(cx, cy)
+    )
 }
 
 /** Альфа неонового слоя от силы свечения темы. */
