@@ -88,6 +88,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -156,6 +157,13 @@ private const val FOCUS = 0.5f
  * левее идут подписи стилей, и тап по ним не должен перехватываться шкалой.
  */
 private val HIT_ZONE_WIDTH = 22.dp
+
+/**
+ * Сколько кадров подряд список может стоять ровно на цели, прежде чем цикл
+ * ведения уснёт до следующего движения пальца. ~10 кадров — это треть
+ * секунды: ловит инерцию измерения Lazy-строк, но не жжёт кадры в простое.
+ */
+private const val IDLE_FRAMES_BEFORE_SLEEP = 10
 
 /** Геометрия стеклянных панелей (варианты В, Г, Ж). */
 private val CapsuleWidth = 62.dp
@@ -468,19 +476,28 @@ fun CategoryScrubber(
         val densityCache = density
         seekJob = scope.launch {
             try {
-                // Прыжок к далёкой цели делаем ровно один раз за цикл: повторный
-                // scrollToItem на тот же индекс означал бы, что LazyList не
-                // отдаёт измеренный элемент, и дальше крутиться бессмысленно.
+                // Какой индекс уже «прыгали» scrollToItem, чтобы не долбить
+                // список одним и тем же прыжком каждый кадр.
                 var jumpedTo = -1
-                var guard = 0
-                while (isActive && guard < 120) {
-                    guard += 1
+                // Подряд идущие кадры «список стоит точно на цели».
+                var idleFrames = 0
+                while (isActive) {
                     val target = seekTargetFor(fractionAt()) ?: break
                     val (index, desiredTop) = target
                     val info = listState.layoutInfo
                     val current = info.visibleItemsInfo.firstOrNull { it.index == index }
                     if (current == null) {
-                        if (index == jumpedTo) break
+                        /*
+                         * Если этот же индекс уже прыгали и он всё ещё не
+                         * измерился — не выходим из цикла (выход убил бы
+                         * реакцию на дальнейшее движение пальца), а просто
+                         * ждём кадр. При уходе пальца на другую категорию
+                         * индекс сменится и прыжок произойдёт снова.
+                         */
+                        if (index == jumpedTo) {
+                            withFrameNanos { }
+                            continue
+                        }
                         jumpedTo = index
                         // Далеко от окна: ставим его к верхней кромке, чтобы
                         // LazyList измерил реальную высоту, и доводим следом.
@@ -497,14 +514,48 @@ fun CategoryScrubber(
                      * порядок уводил бы список от цели на каждом кадре.
                      */
                     val step = (current.offset - desiredTop).roundToInt()
-                    if (step == 0) break
+                    if (step == 0) {
+                        /*
+                         * Цель достигнута. Ждём кадр и пересчитываем заново —
+                         * палец может двинуться дальше уже через кадр. Но
+                         * считаем ПОДРЯД идущие «пустые» кадры: если список
+                         * стоит на цели и палец не двигается, крутить цикл
+                         * вечно незачем — выходим и просыпаемся от нового
+                         * движения. Раньше здесь стоял break сразу, из-за
+                         * этого жест умирал на первом же совпадении и список
+                         * «замирал» до следующего нажатия.
+                         */
+                        idleFrames += 1
+                        if (idleFrames > IDLE_FRAMES_BEFORE_SLEEP) {
+                            /*
+                             * Долгий простой: палец стоит, список на цели.
+                             * Крутить layoutInfo каждый кадр незачем — ждём
+                             * именно ИЗМЕНЕНИЯ доли пальца через snapshotFlow,
+                             * а не кадры. draggable-ветка пишет dragFraction
+                             * в состоянии, поэтому подписка просыпается сразу
+                             * на движении, без опроса.
+                             */
+                            val startFraction = fractionAt()
+                            snapshotFlow { fractionAt() }
+                                .first { it != startFraction }
+                            idleFrames = 0
+                            continue
+                        }
+                        withFrameNanos { }
+                        continue
+                    }
+                    idleFrames = 0
                     // Шаг ограничен разумным «экраном»: длинная добивка не
                     // проскакивает цель между двумя далёкими группами.
                     val limit = with(densityCache) { 480.dp.toPx() }.toInt()
-                    val consumed = listState.scrollBy(
-                        step.coerceIn(-limit, limit).toFloat()
-                    )
-                    if (consumed == 0f) break
+                    listState.scrollBy(step.coerceIn(-limit, limit).toFloat())
+                    /*
+                     * Возвращённое scrollBy расстояние здесь не проверяем:
+                     * у края списка оно равно нулю, но жест продолжается —
+                     * палец может увести цель в обратную сторону, и следующий
+                     * кадр это увидит. Единственный выход из цикла — отмена
+                     * корутины при отпускании пальца.
+                     */
                     withFrameNanos { }
                 }
             } finally {

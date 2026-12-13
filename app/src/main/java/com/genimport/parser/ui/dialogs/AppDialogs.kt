@@ -190,10 +190,19 @@ private fun ArenaDialogHeader(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 9.dp)
             ) {
+                /*
+                 * heightIn(min), а не height(28.dp). В строке два текста:
+                 * заголовок 13.sp и подзаголовок 9.sp — при системном шрифте
+                 * крупнее 100 % они вместе занимают 30–40.dp, и жёсткая
+                 * высота 28.dp сжимала подзаголовок почти в ноль: вместо
+                 * строки версии оставалась пустая полоса, из-за которой
+                 * шапка выглядела «съехавшей». Минимум сохраняет прежнюю
+                 * высоту для окон без подзаголовка.
+                 */
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(28.dp),
+                        .heightIn(min = 28.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
