@@ -172,6 +172,13 @@ private val CapsuleWidth = 62.dp
 private val TrackStripHeight = 30.dp
 
 /**
+ * Высота зоны захвата вокруг горизонтального трека: палец должен попадать
+ * в него комфортно, но полоса не должна перекрывать нижние карточки списка.
+ * Сам трек нарисован на 12.dp от низа полосы, толщиной 3.dp.
+ */
+private val TRACK_HIT_HEIGHT = 18.dp
+
+/**
  * Тактильный скроллер-карта категорий: семь визуальных стилей из
  * прототипа `scrubber_demo.html`, переключаемых в настройках.
  *
@@ -216,7 +223,9 @@ fun CategoryScrubber(
     // Кэш на 64 результата: семь стилей держат не больше 20 подписей на кадр,
     // но при переключении стиля и темы кэш успевает остыть — 64 покрывает
     // прокрутку без единого пересчёта раскладки текста.
-    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
+    // 256 записей: подписи 7 стилей + мини-превью + ленты категорий.
+    // На 64 кэш переполнялся на длинных названиях и мерил текст заново.
+    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
 
     // Свежая версия списка категорий для жестов и эффектов. Общее число
     // элементов здесь намеренно НЕ кэшируется: чтение layoutInfo в теле
@@ -377,11 +386,17 @@ fun CategoryScrubber(
         }
     }
 
-    val geometry = remember(
-        segments.size,
-        segments.sumOf { it.itemCount },
-        segments.lastOrNull()?.firstLazyIndex ?: 0
-    ) {
+    /*
+     * Ключ — САМ список, а не только его размеры.
+     *
+     * Раньше здесь стояли `segments.size`, сумма `itemCount` и последний
+     * `firstLazyIndex`. Переименование пользовательской группы (например
+     * «Сармы» -> «Пептиды») или перестановка групп с теми же счётчиками
+     * ключ не меняли, и подписи на шкале оставались прежними до
+     * перезапуска экрана. Data-класс [CategorySegment] сравнивается по
+     * значению, поэтому список целиком — точный и дешёвый ключ.
+     */
+    val geometry = remember(segments) {
         buildGeometry(segments)
     }
 
@@ -577,50 +592,20 @@ fun CategoryScrubber(
         if (style == ScrubberStyle.MINIMAL_TRACK) {
             // --- Е: горизонтальный трек у нижнего края, над кнопкой «Наверх».
             if (laneAttached) {
+                /*
+                 * Трек занимает всю ширину — но только для отрисовки.
+                 * pointerInput здесь больше не висит: полоса высотой
+                 * [TrackStripHeight] (30.dp) по низу экрана перекрывала
+                 * нижние карточки, и касание по ним уходило в скроллер.
+                 * Жест переехал на полосу [TRACK_HIT_HEIGHT] (18.dp),
+                 * посаженную прямо на линию трека.
+                 */
                 val trackModifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(TrackStripHeight)
                     .graphicsLayer { alpha = laneAlpha }
                     .onSizeChanged { laneWidthPx = it.width }
-                    // pointerInput подключается только у видимого трека:
-                    // в покое над списком нет ни одного перехватчика.
-                    .then(
-                        if (laneInteractive) {
-                            Modifier.pointerInput(style, laneInteractive) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    down.consume()
-                                    dragActive = true
-                                    // Геометрия шкалы фиксируется на весь жест:
-                                    // иначе дорожка уедет из-под пальца, если
-                                    // посреди перетаскивания изменится высота.
-                                    railInsetAtGesture = railTopInsetNow
-                                    val width = size.width.toFloat()
-                                    fun fractionAt(x: Float): Float =
-                                        (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                    dragFraction = fractionAt(down.position.x)
-                                    // Цикл читает dragFraction напрямую из состояния:
-                                    // каждый кадр берётся самая свежая доля пальца.
-                                    seekLoop { dragFraction }
-                                    try {
-                                        drag(down.id) { change ->
-                                            change.consume()
-                                            dragFraction = fractionAt(change.position.x)
-                                        }
-                                    } finally {
-                                        // Отпустили палец: ведение останавливается на
-                                        // достигнутой позиции, догоняющих прокруток нет.
-                                        seekJob?.cancel()
-                                        seekJob = null
-                                        dragActive = false
-                                    }
-                                }
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
                 Box(trackModifier) {
                     Canvas(Modifier.fillMaxSize()) {
                         drawMinimalTrack(
@@ -630,11 +615,75 @@ fun CategoryScrubber(
                             measurer = textMeasurer
                         )
                     }
+                    /*
+                     * --- Зона жеста: узкая полоса ВОКРУГ САМОГО ТРЕКА ---
+                     *
+                     * Трек горизонтальный и тянется от 6.dp до w-6.dp на
+                     * высоте TrackStripHeight - 12.dp. Вести по нему надо
+                     * всей рукой, а не только справа, поэтому зона захвата
+                     * повторяет его форму: во всю ширину, но высотой
+                     * [TRACK_HIT_HEIGHT], посаженная на ту же линию.
+                     *
+                     * Раньше pointerInput висел на всём Box высотой
+                     * [TrackStripHeight] (30.dp), то есть перекрывал нижние
+                     * карточки списка: касание по ним уходило в скроллер
+                     * вместо открытия товара.
+                     */
+                    if (laneInteractive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(TRACK_HIT_HEIGHT)
+                                .pointerInput(style, laneInteractive) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        dragActive = true
+                                        // Геометрия шкалы фиксируется на весь жест:
+                                        // иначе дорожка уедет из-под пальца, если
+                                        // посреди перетаскивания изменится высота.
+                                        railInsetAtGesture = railTopInsetNow
+                                        // Зона захвата совпадает по ширине с треком,
+                                        // поэтому координата пальца в ней — уже
+                                        // координата трека.
+                                        val width = size.width.toFloat()
+                                        fun fractionAt(x: Float): Float =
+                                            (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                        dragFraction = fractionAt(down.position.x)
+                                        // Цикл читает dragFraction напрямую из состояния:
+                                        // каждый кадр берётся самая свежая доля пальца.
+                                        seekLoop { dragFraction }
+                                        try {
+                                            drag(down.id) { change ->
+                                                change.consume()
+                                                dragFraction = fractionAt(change.position.x)
+                                            }
+                                        } finally {
+                                            // Отпустили палец: ведение останавливается на
+                                            // достигнутой позиции, догоняющих прокруток нет.
+                                            seekJob?.cancel()
+                                            seekJob = null
+                                            dragActive = false
+                                        }
+                                    }
+                                }
+                        )
+                    }
                 }
             }
         } else {
             // --- А, Б, В, Г, Д, Ж: вертикальная полоса у правого края.
             if (laneAttached) {
+                /*
+                 * Полоса шириной 88.dp — только для ОТРИСОВКИ.
+                 *
+                 * pointerInput здесь больше не висит: раньше он стоял на
+                 * всём этом Box, и при видимой шкале касания по карточкам
+                 * в левых 66.dp (из 88) попадали в скроллер, а не в список.
+                 * Жест переехал на узкий дочерний Box шириной [HIT_ZONE_WIDTH]
+                 * у правого края — ровно туда, где нарисована дорожка.
+                 */
                 val laneModifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = railTopInset, bottom = RailBottomInset)
@@ -645,105 +694,6 @@ fun CategoryScrubber(
                         laneHeightPx = it.height
                         laneWidthPx = it.width
                     }
-                    // Жест живёт на узкой полосе 22.dp справа. Ширина отрисовки
-                    // остаётся прежней: подписи «Меток» и «Индекса» выходят
-                    // левее hit-зоны и не обрезаются.
-                    .then(
-                        if (laneInteractive) {
-                            Modifier.pointerInput(style, laneInteractive) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val laneW = size.width.toFloat()
-                                    val hitZone = with(density) { HIT_ZONE_WIDTH.toPx() }
-                                    if (laneW - down.position.x > hitZone) return@awaitEachGesture
-                                    down.consume()
-                                    dragActive = true
-                                    railInsetAtGesture = railTopInsetNow
-                                    // Высота читается на КАЖДОМ движении пальца, а не
-                                    // захватывается при нажатии: если во время ведения
-                                    // раскроется консоль и шкала переедет вниз, привязка
-                                    // к старой высоте дала бы неверную категорию.
-                                    dragFraction = yToFraction(
-                                        down.position.y,
-                                        laneHeightPxState.value
-                                    )
-                                    seekLoop { dragFraction }
-                                    var traveled = 0f
-                                    try {
-                                        drag(down.id) { change ->
-                                            change.consume()
-                                            traveled = max(
-                                                traveled,
-                                                abs(change.position.y - down.position.y)
-                                            )
-                                            dragFraction = yToFraction(
-                                                change.position.y,
-                                                laneHeightPxState.value
-                                            )
-                                        }
-                                    } finally {
-                                        seekJob?.cancel()
-                                        seekJob = null
-                                        railInsetAtGesture = null
-                                        val wasTap = traveled < with(density) { 6.dp.toPx() }
-                                        val tappedStyle = segsStyleTapJump(style)
-                                        if (wasTap && tappedStyle) {
-                                            // Ж: короткий тап переносит к центру категории строки.
-                                            val padPx = with(density) { 13.dp.toPx() }
-                                            val rows = rowCenters(
-                                                count = segsState.value.size,
-                                                heightPx = laneHeightPxState.value.toFloat()
-                                                    .coerceAtLeast(1f),
-                                                padPx = padPx
-                                            )
-                                            val tapped = rows.indices.minByOrNull {
-                                                abs(rows[it] - down.position.y)
-                                            } ?: 0
-                                            val seg = segsState.value.getOrNull(tapped)
-                                            if (seg != null) {
-                                                val info = listState.layoutInfo
-                                                val total = info.totalItemsCount
-                                                val span = segmentSpan(
-                                                    segsState.value,
-                                                    tapped,
-                                                    total
-                                                )
-                                                // Середина категории едет на линию фокуса,
-                                                // а не к верхнему краю: тап и перетаскивание
-                                                // в итоге дают одну и ту же картину.
-                                                val targetIndex = (seg.firstLazyIndex + span / 2)
-                                                    .coerceIn(0, (total - 1).coerceAtLeast(0))
-                                                val viewH =
-                                                    (info.viewportEndOffset - info.viewportStartOffset)
-                                                        .toFloat()
-                                                val focusPx = viewH * FOCUS
-                                                val current = info.visibleItemsInfo
-                                                    .firstOrNull { it.index == targetIndex }
-                                                // Тот же закон, что в seekLoop:
-                                                // d = текущий верх − желаемый верх.
-                                                val delta = if (current != null) {
-                                                    (current.offset - focusPx).roundToInt()
-                                                } else {
-                                                    0
-                                                }
-                                                scope.launch {
-                                                    if (current != null) {
-                                                        listState.scrollBy(delta.toFloat())
-                                                    } else {
-                                                        listState.scrollToItem(targetIndex)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        dragActive = false
-                                        railInsetAtGesture = null
-                                    }
-                                }
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
                 Box(laneModifier) {
                     Canvas(Modifier.fillMaxSize()) {
                         drawScrubberStyle(
@@ -752,6 +702,102 @@ fun CategoryScrubber(
                             lensFraction = lensFraction(),
                             viewportFraction = viewportFraction,
                             measurer = textMeasurer
+                        )
+                    }
+                    // --- Зона жеста: только узкая полоса справа ---
+                    if (laneInteractive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .fillMaxHeight()
+                                .width(HIT_ZONE_WIDTH)
+                                .pointerInput(style, laneInteractive) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        dragActive = true
+                                        railInsetAtGesture = railTopInsetNow
+                                        // Высота читается на КАЖДОМ движении пальца, а не
+                                        // захватывается при нажатии: если во время ведения
+                                        // раскроется консоль и шкала переедет вниз, привязка
+                                        // к старой высоте дала бы неверную категорию.
+                                        dragFraction = yToFraction(
+                                            down.position.y,
+                                            laneHeightPxState.value
+                                        )
+                                        seekLoop { dragFraction }
+                                        var traveled = 0f
+                                        try {
+                                            drag(down.id) { change ->
+                                                change.consume()
+                                                traveled = max(
+                                                    traveled,
+                                                    abs(change.position.y - down.position.y)
+                                                )
+                                                dragFraction = yToFraction(
+                                                    change.position.y,
+                                                    laneHeightPxState.value
+                                                )
+                                            }
+                                        } finally {
+                                            seekJob?.cancel()
+                                            seekJob = null
+                                            railInsetAtGesture = null
+                                            val wasTap = traveled < with(density) { 6.dp.toPx() }
+                                            val tappedStyle = segsStyleTapJump(style)
+                                            if (wasTap && tappedStyle) {
+                                                // Ж: короткий тап переносит к центру категории строки.
+                                                val padPx = with(density) { 13.dp.toPx() }
+                                                val rows = rowCenters(
+                                                    count = segsState.value.size,
+                                                    heightPx = laneHeightPxState.value.toFloat()
+                                                        .coerceAtLeast(1f),
+                                                    padPx = padPx
+                                                )
+                                                val tapped = rows.indices.minByOrNull {
+                                                    abs(rows[it] - down.position.y)
+                                                } ?: 0
+                                                val seg = segsState.value.getOrNull(tapped)
+                                                if (seg != null) {
+                                                    val info = listState.layoutInfo
+                                                    val total = info.totalItemsCount
+                                                    val span = segmentSpan(
+                                                        segsState.value,
+                                                        tapped,
+                                                        total
+                                                    )
+                                                    // Середина категории едет на линию фокуса,
+                                                    // а не к верхнему краю: тап и перетаскивание
+                                                    // в итоге дают одну и ту же картину.
+                                                    val targetIndex = (seg.firstLazyIndex + span / 2)
+                                                        .coerceIn(0, (total - 1).coerceAtLeast(0))
+                                                    val viewH =
+                                                        (info.viewportEndOffset - info.viewportStartOffset)
+                                                            .toFloat()
+                                                    val focusPx = viewH * FOCUS
+                                                    val current = info.visibleItemsInfo
+                                                        .firstOrNull { it.index == targetIndex }
+                                                    // Тот же закон, что в seekLoop:
+                                                    // d = текущий верх − желаемый верх.
+                                                    val delta = if (current != null) {
+                                                        (current.offset - focusPx).roundToInt()
+                                                    } else {
+                                                        0
+                                                    }
+                                                    scope.launch {
+                                                        if (current != null) {
+                                                            listState.scrollBy(delta.toFloat())
+                                                        } else {
+                                                            listState.scrollToItem(targetIndex)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            dragActive = false
+                                            railInsetAtGesture = null
+                                        }
+                                    }
+                                }
                         )
                     }
                 }

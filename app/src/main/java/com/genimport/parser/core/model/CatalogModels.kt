@@ -128,36 +128,95 @@ object CustomGroupTree {
     )
 
     private const val FILE_NAME = "custom_groups.json"
+    private const val BAK_FILE_NAME = "custom_groups.json.bak"
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val lock = Any()
 
     fun file(context: Context): File = File(context.filesDir, FILE_NAME)
 
-    /** Читает дерево; отсутствующий или битый файл даёт пустой снимок. */
+    /** Резервная копия предыдущего удачного дерева. */
+    private fun backupFile(context: Context): File =
+        File(context.filesDir, BAK_FILE_NAME)
+
+    /**
+     * Читает дерево.
+     *
+     * Порядок восстановления тот же, что у [CatalogStorage]: основной файл,
+     * затем `.bak`, затем пустой снимок. Раньше битый `custom_groups.json`
+     * молча давал пустое дерево — все пользовательские группы и скрытые
+     * встроенные группы исчезали из интерфейса без единой строки в консоли,
+     * хотя сами товары оставались в базе.
+     */
     fun load(context: Context): Snapshot = synchronized(lock) {
         val target = file(context)
-        if (!target.exists()) return Snapshot()
-        try {
-            val parsed = gson.fromJson(target.readText(Charsets.UTF_8), Snapshot::class.java)
-            if (parsed == null) Snapshot() else parsed
+        if (target.exists()) {
+            parseOrNull(target)?.let { return it }
+        }
+        // Основной файл отсутствует или повреждён — пробуем копию.
+        val restored = parseOrNull(backupFile(context))
+        if (restored != null) {
+            /*
+             * Копию нашли и прочитали: сразу возвращаем её на место
+             * основного файла. Иначе следующее сохранение сняло бы .bak
+             * с уже испорченного файла, и спасать стало бы нечего.
+             */
+            writeAtomically(context, restored)
+            EventLog.log(
+                LogKind.INFO,
+                "[ГРУППЫ]",
+                "Дерево восстановлено из копии",
+                "групп: ${restored.groups.size}"
+            )
+            return restored
+        }
+        Snapshot()
+    }
+
+    /** Разбор файла; `null`, если файла нет, он пуст или битый. */
+    private fun parseOrNull(target: File): Snapshot? {
+        if (!target.exists() || target.length() == 0L) return null
+        return try {
+            val text = target.readText(Charsets.UTF_8)
+            if (text.isBlank()) return null
+            gson.fromJson(text, Snapshot::class.java)
         } catch (e: Exception) {
-            Snapshot()
+            null
         }
     }
 
-    /** Атомарная запись через временный файл: недописанный JSON не останется. */
+    /**
+     * Атомарная запись через временный файл с резервной копией: недописанный
+     * JSON не останется, а предыдущее валидное дерево сохраняется в `.bak`.
+     */
     fun save(context: Context, snapshot: Snapshot) {
         synchronized(lock) {
             val target = file(context)
-            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-            val json = gson.toJson(snapshot)
-            tmp.outputStream().bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(json)
-                writer.flush()
+            /*
+             * Снимок делается ДО перезаписи и только если текущий файл
+             * читается: иначе бэкапом стал бы уже битый файл.
+             */
+            if (parseOrNull(target) != null) {
+                try {
+                    target.copyTo(backupFile(context), overwrite = true)
+                } catch (ignored: Exception) {
+                    // Нет места или файл занят — пишем без копии, но не падаем.
+                }
             }
-            if (!tmp.renameTo(target)) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
+            writeAtomically(context, snapshot)
+        }
+    }
+
+    /** Запись через временный файл; вызывается под [lock]. */
+    private fun writeAtomically(context: Context, snapshot: Snapshot) {
+        val target = file(context)
+        val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+        val json = gson.toJson(snapshot)
+        tmp.outputStream().bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.write(json)
+            writer.flush()
+        }
+        if (!tmp.renameTo(target)) {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
     }
 
@@ -269,9 +328,25 @@ object CatalogStorage {
      */
     private var cachedProducts: List<Product>? = null
 
+    /**
+     * Признак «последняя запись дошла до диска».
+     *
+     * `true` — кэш и файл синхронны, повторное чтение бессмысленно.
+     * `false` — запись сорвалась (нет места / файл занят), и следующий
+     * `load` обязан перечитать файл: в памяти мог остаться список,
+     * которого на диске нет.
+     *
+     * Смысл флага в связке с [cachedProducts]: пока он `true`, серия
+     * быстрых тапов по звёздочке идёт по памяти и не поднимает JSON с
+     * диска между нажатиями. До v2.5 кэша не было вовсе, и каждый тап
+     * парсил всю базу заново.
+     */
+    private var lastWriteOk = true
+
     /** Сбрасывает кэш: следующий `load` перечитает файл с диска. */
     fun invalidateCache() {
         cachedProducts = null
+        lastWriteOk = true
     }
 
     fun databaseFile(context: Context): File =
@@ -305,7 +380,12 @@ object CatalogStorage {
      * мьютекс второй раз — для [Mutex] это гарантированная взаимоблокировка.
      */
     private fun loadLocked(context: Context): List<Product> {
-        cachedProducts?.let { cached -> return cached }
+        /*
+         * Кэш отдаётся, только если он есть И последняя запись удалась.
+         * После сорванной записи список в памяти может отличаться от
+         * файла, поэтому он перечитывается.
+         */
+        cachedProducts?.let { cached -> if (lastWriteOk) return cached }
 
         val target = databaseFile(context)
         val loaded = if (!target.exists()) {
@@ -348,6 +428,13 @@ object CatalogStorage {
             }
         }
         cachedProducts = loaded
+        /*
+         * Файл только что прочитан с диска — кэш снова ему соответствует,
+         * даже если до этого запись срывалась. Без сброса флага каждый
+         * следующий load перечитывал бы JSON заново, и кэш перестал бы
+         * работать после первой же неудачной записи.
+         */
+        lastWriteOk = true
         return loaded
     }
 
@@ -450,7 +537,13 @@ object CatalogStorage {
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
             cachedProducts = products
+            lastWriteOk = true
         } catch (e: Exception) {
+            /*
+             * Запись не удалась: помечаем кэш как ненадёжный. Следующий
+             * load перечитает файл и заодно восстановит флаг.
+             */
+            lastWriteOk = false
             /*
              * Диск переполнен или файл занят: кэш НЕ трогаем, иначе UI
              * показал бы изменение, которого нет в базе, и после перезапуска

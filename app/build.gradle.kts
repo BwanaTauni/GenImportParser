@@ -1,3 +1,5 @@
+import org.gradle.api.GradleException
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -15,36 +17,43 @@ android {
         // уникальный versionCode, поэтому OTA-апдейтер может сравнить
         // BuildConfig.VERSION_CODE с маркером BUILD_CODE в релизе.
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "2.4.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionName = "2.5.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     /**
      * Постоянный ключ подписи: один и тот же сертификат на каждой сборке,
      * иначе Android отказывается ставить новый APK поверх установленного.
      *
-     * v2.4: пароли больше не лежат в репозитории. CI передаёт их через
-     * переменные окружения из GitHub Secrets:
-     *   SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD.
-     * Сам .jks тоже приходит из секрета (SIGNING_KEYSTORE_BASE64) и
-     * распаковывается шагом workflow до сборки.
+     * v2.5: пароли берутся СТРОГО из окружения — фолбэков больше нет.
      *
-     * Фолбэк для локальной сборки: если переменных нет (обычный ноутбук
-     * без секретов), берутся прежние значения, чтобы `assembleRelease`
-     * работал офлайн. В CI фолбэк не срабатывает — переменные заданы.
+     * v2.4 оставляла в коде запасные значения пароля и алиаса, чтобы
+     * `assembleRelease` работал на ноутбуке без секретов. Это сводило защиту
+     * на нет: пароль по-прежнему лежал в репозитории открытым текстом, и
+     * любой, кто получил доступ к исходникам, подписывал APK, который Android
+     * примет поверх установленного приложения.
+     *
+     * Теперь при отсутствии переменной сборка падает сразу и внятно, а не
+     * тихо подписывается известным всему миру ключом. CI передаёт значения из
+     * GitHub Secrets:
+     *   SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD.
+     * Сам .jks приходит из секрета SIGNING_KEYSTORE_BASE64 и распаковывается
+     * шагом workflow до сборки.
+     *
+     * Для локальной сборки переменные задаются вручную в окружении терминала.
      */
-    val signingStorePassword =
-        System.getenv("SIGNING_STORE_PASSWORD") ?: "genimport123"
-    val signingKeyAlias =
-        System.getenv("SIGNING_KEY_ALIAS") ?: "genimport"
-    val signingKeyPassword =
-        System.getenv("SIGNING_KEY_PASSWORD") ?: "genimport123"
-
     signingConfigs {
         create("persistent") {
             storeFile = file("genimport_signing.jks")
-            storePassword = signingStorePassword
-            keyAlias = signingKeyAlias
-            keyPassword = signingKeyPassword
+            /*
+             * Только из окружения, без запасных значений: если переменной
+             * нет, поле остаётся null, и подпись не пройдёт. Проверка
+             * вынесена на этап выполнения задачи упаковки (см. конец файла),
+             * чтобы конфигурация проекта не падала при sync в Android Studio
+             * и `./gradlew tasks`, где подпись не нужна вовсе.
+             */
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
         }
     }
 
@@ -105,6 +114,37 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+/*
+ * Проверка подписи на этапе выполнения, а не конфигурации.
+ *
+ * Если переменных окружения нет, AGP упал бы с невнятным сообщением о
+ * невозможности подписать APK (или, хуже, собрал бы неподписанный релиз).
+ * Здесь сборка останавливается сразу и говорит, чего именно не хватает.
+ *
+ * Проверяется только при реальной упаковке: `./gradlew tasks`, lint и sync
+ * в Android Studio проходят без секретов.
+ */
+tasks.matching { task ->
+    task.name.startsWith("assemble") || task.name.startsWith("bundle")
+}.configureEach {
+    doFirst {
+        val required = listOf(
+            "SIGNING_STORE_PASSWORD" to System.getenv("SIGNING_STORE_PASSWORD"),
+            "SIGNING_KEY_ALIAS" to System.getenv("SIGNING_KEY_ALIAS"),
+            "SIGNING_KEY_PASSWORD" to System.getenv("SIGNING_KEY_PASSWORD")
+        )
+        val missing = required.filter { (_, value) -> value.isNullOrBlank() }
+            .map { (name, _) -> name }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "Не заданы переменные окружения: ${missing.joinToString(", ")}. " +
+                    "В CI они приходят из GitHub Secrets; для локальной сборки " +
+                    "задайте их вручную перед запуском."
+            )
         }
     }
 }

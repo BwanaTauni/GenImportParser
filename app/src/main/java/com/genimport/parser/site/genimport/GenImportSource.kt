@@ -103,6 +103,12 @@ object ParserEngine : SiteSourceAdapter {
     private const val DISCOUNT_HINT_SELECTOR =
         ".discount, .saving, .percent, .sticker__item, .label-danger, .product-discount"
 
+    /**
+     * Порог снятия с витрины: доля активной базы, выше которой «пропавшие»
+     * позиции считаются ошибкой обхода, а не реальным исчезновением.
+     */
+    private const val VANISHED_RATIO_PERCENT = 25
+
     /** В теме UniShop2 блок корзины получает класс disabled у отсутствующих товаров. */
     private const val CART_BLOCK_SELECTOR = ".product-thumb__cart, .cart"
 
@@ -174,7 +180,25 @@ object ParserEngine : SiteSourceAdapter {
             }
 
             val collected = mutableListOf<Product>()
-            val globalSeen = HashSet<String>()
+            /*
+             * ДВА разных множества — и это принципиально.
+             *
+             * В v2.4 здесь было одно `globalSeen`, и URL карточки попадал в
+             * него ещё до разбора. Следующая проверка `globalSeen.add(url)`
+             * для того же товара возвращала false ВСЕГДА, поэтому `collected`
+             * оставался пустым и обновление заканчивалось строкой
+             * «Товары не найдены, база не изменена». Каталог не собирался
+             * вообще.
+             *
+             * Теперь множества разделены по смыслу:
+             *  - [onShowcase] — «этот URL виден на витрине». Заполняется по
+             *    карточке ДО разбора, поэтому битая карточка тоже считается
+             *    присутствующей и не попадает в «снятые с продажи»;
+             *  - [collectedUrls] — «этот товар уже добавлен в collected».
+             *    Нужно только для защиты от дублей между категориями.
+             */
+            val onShowcase = HashSet<String>()
+            val collectedUrls = HashSet<String>()
 
             /*
              * Счётчики неполноты обхода.
@@ -246,13 +270,13 @@ object ParserEngine : SiteSourceAdapter {
                          * «исчезнувших» и получили ложный inStock = false.
                          */
                         val cardUrl = cardUrlOf(card, pageUrl)
-                        if (cardUrl != null) globalSeen.add(cardUrl)
+                        if (cardUrl != null) onShowcase.add(cardUrl)
 
                         val product = parseCard(card, pageUrl) ?: continue
                         if (categorySeen.add(product.url)) {
                             addedOnPage++
                             categoryProducts.add(product)
-                            if (globalSeen.add(product.url)) {
+                            if (collectedUrls.add(product.url)) {
                                 collected.add(product)
                             }
                         }
@@ -320,13 +344,52 @@ object ParserEngine : SiteSourceAdapter {
              * Пользовательские метки (избранное, архив, ручная группа)
              * не трогаются — меняется только признак наличия.
              */
-            val vanishedUrls = if (networkErrors == 0 && failedCategories == 0) {
+            val cleanPass = networkErrors == 0 && failedCategories == 0
+            val activeBase = merged.count { product -> product.inStock }
+            val missingCandidates = if (cleanPass) {
                 merged.asSequence()
-                    .filter { product -> product.inStock && product.url !in globalSeen }
+                    .filter { product -> product.inStock && product.url !in onShowcase }
                     .map { product -> product.url }
                     .toList()
             } else {
                 emptyList()
+            }
+
+            /*
+             * Предохранитель «слишком много пропало».
+             *
+             * Даже при чистом обходе массовое исчезновение — почти всегда
+             * признак того, что сайт сменил вёрстку, отдал капчу или
+             * редиректнул категорию на страницу-заглушку: карточки есть,
+             * но наш селектор их больше не видит. Снимать с витрины
+             * четверть каталога по такой причине нельзя.
+             *
+             * Порог — 25 % активной базы. Выше — наличие не трогаем и
+             * пишем громкое предупреждение в консоль.
+             */
+            val vanishedUrls = if (
+                missingCandidates.isNotEmpty() &&
+                missingCandidates.size * 100 < activeBase * VANISHED_RATIO_PERCENT
+            ) {
+                missingCandidates
+            } else {
+                emptyList()
+            }
+
+            val vanishedTooMany = missingCandidates.isNotEmpty() && vanishedUrls.isEmpty()
+            if (vanishedTooMany) {
+                val share = if (activeBase > 0) {
+                    (missingCandidates.size * 100) / activeBase
+                } else {
+                    100
+                }
+                EventLog.log(
+                    LogKind.INFO,
+                    "[ПАРСЕР]",
+                    "Пропало слишком много",
+                    "не найдено ${missingCandidates.size} из $activeBase (${share}%) — " +
+                        "порог $VANISHED_RATIO_PERCENT%, наличие не изменено"
+                )
             }
 
             if (vanishedUrls.isNotEmpty()) {
@@ -557,6 +620,14 @@ object ParserEngine : SiteSourceAdapter {
         .timeout(CatalogConfig.TIMEOUT_MS)
         .ignoreHttpErrors(true)
         .ignoreContentType(true)
+        /*
+         * Jsoup по умолчанию обрезает тело ответа на 1 МБ (maxBodySize).
+         * Категории с `limit=100` и разметкой UniShop2 легко переваливают
+         * за 2 МБ, и страница приходила бы укороченной: часть карточек
+         * терялась бы молча, а «найдено меньше товаров» выглядело бы как
+         * «товары сняли с продажи». 0 = без ограничения.
+         */
+        .maxBodySize(0)
         .followRedirects(true)
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
