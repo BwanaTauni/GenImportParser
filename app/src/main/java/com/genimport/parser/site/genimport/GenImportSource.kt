@@ -149,11 +149,7 @@ object ParserEngine : SiteSourceAdapter {
             onProgress(ParseProgress(message = "Загрузка главной страницы…"))
             EventLog.liveStatus = "Загрузка главной страницы…"
 
-            val home: Document? = try {
-                newConnection(CatalogConfig.BASE_URL).get()
-            } catch (e: Exception) {
-                null
-            }
+            val home: Document? = fetchDocument(CatalogConfig.BASE_URL)
             if (home == null) {
                 onProgress(
                     ParseProgress(
@@ -201,11 +197,7 @@ object ParserEngine : SiteSourceAdapter {
 
                     delay(CatalogConfig.REQUEST_DELAY_MS)
 
-                    val document: Document? = try {
-                        newConnection(pageUrl).get()
-                    } catch (e: Exception) {
-                        null
-                    }
+                    val document: Document? = fetchDocument(pageUrl)
                     if (document == null) break
 
                     val cards = findCards(document)
@@ -384,6 +376,43 @@ object ParserEngine : SiteSourceAdapter {
                     .aliasesAndSummary
                     .ifBlank { previous.aliasesAndSummary }
             )
+        }
+    }
+
+    /**
+     * Загружает страницу и проверяет HTTP-статус.
+     *
+     * `ignoreHttpErrors(true)` в [newConnection] нужен, чтобы ошибка 4xx/5xx
+     * не бросала исключение и страницу можно было разобрать как есть — но
+     * молча писать «категория пуста» по ответу 500 нельзя: пользователь
+     * должен видеть, что дело в сервере. Поэтому код ответа проверяется
+     * явно, и всё вне 200..299 уходит предупреждением в консоль событий.
+     *
+     * Возвращает `null`, только если подключились с ошибкой: разбирать
+     * страницу ошибки бессмысленно, а обход категории на этом прерывается.
+     */
+    private fun fetchDocument(url: String): Document? {
+        val response: Connection.Response = try {
+            newConnection(url).execute()
+        } catch (e: Exception) {
+            return null
+        }
+        val status = response.statusCode()
+        if (status !in 200..299) {
+            // Тело ответа не разбираем: на 404/500 там страница ошибки,
+            // а не каталог, и «пустая категория» в логе была бы ложью.
+            EventLog.log(
+                LogKind.INFO,
+                "[СЕТЬ]",
+                "HTTP $status",
+                url.substringAfterLast('/').ifBlank { url.take(64) }
+            )
+            return null
+        }
+        return try {
+            response.parse()
+        } catch (e: Exception) {
+            null
         }
     }
 

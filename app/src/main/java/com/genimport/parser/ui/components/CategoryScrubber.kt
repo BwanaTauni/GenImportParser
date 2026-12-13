@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.genimport.parser.core.log.EventLog
@@ -135,6 +138,20 @@ private val WaveRadius = 75.dp
 /** Разлёт подписей в «веере» (варианты Б и Г). */
 private val FanSpread = 26.dp
 
+/**
+ * Единая линия фокуса: доля высоты окна просмотра от его верха.
+ * 0.5 — ровно середина экрана. И чтение позиции списка, и запись при
+ * перетаскивании шкалы считают от этой линии, поэтому категория под
+ * пальцем и категория «в фокусе» — всегда одна и та же.
+ */
+private const val FOCUS = 0.5f
+
+/**
+ * Ширина зоны захвата у правого края дорожки. Жест слушается только здесь:
+ * левее идут подписи стилей, и тап по ним не должен перехватываться шкалой.
+ */
+private val HIT_ZONE_WIDTH = 22.dp
+
 /** Геометрия стеклянных панелей (варианты В, Г, Ж). */
 private val CapsuleWidth = 62.dp
 
@@ -151,6 +168,11 @@ private val TrackStripHeight = 30.dp
  *  - виброотклик и щелчок на пересечении границ категорий — и при прокрутке,
  *    и при ведении пальцем (если включены в [AppSettings]);
  *  - выноска с полным названием живёт строго пока палец зажат.
+ *
+ * Единая линия фокуса (v2.1). И чтение позиции, и запись при перетаскивании
+ * считают от одной и той же линии `FOCUS = 0.5f` — середины окна просмотра.
+ * Позиция читается в draw-фазе через лямбду [lensFraction], поэтому флинг
+ * не перезапускает твин и не даёт задержки в 1–2 кадра.
  *
  * Видимость: в режиме «Всегда» полоса закреплена; в режиме «При прокрутке»
  * она проявляется на скролле или драге и плавно гаснет через секунду после
@@ -177,20 +199,29 @@ fun CategoryScrubber(
     val scope = rememberCoroutineScope()
     val clicker = rememberClickPlayer()
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer()
 
-    // Свежие версии входных данных для жестов и эффектов.
+    // Кэш на 64 результата: семь стилей держат не больше 20 подписей на кадр,
+    // но при переключении стиля и темы кэш успевает остыть — 64 покрывает
+    // прокрутку без единого пересчёта раскладки текста.
+    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
+
+    // Свежая версия списка категорий для жестов и эффектов. Общее число
+    // элементов здесь намеренно НЕ кэшируется: чтение layoutInfo в теле
+    // композиции подписало бы скроллер на каждый кадр флинга. Жест читает
+    // его сам, в момент нажатия.
     val segsState = rememberUpdatedState(segments)
-    val totalState = rememberUpdatedState(listState.layoutInfo.totalItemsCount)
 
     var laneHeightPx by remember { mutableIntStateOf(0) }
     var laneWidthPx by remember { mutableIntStateOf(0) }
     var dragActive by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var lastScrolledIndex by remember { mutableIntStateOf(-1) }
+    var lastScrollOffset by remember { mutableIntStateOf(0) }
     var calloutHeightPx by remember { mutableIntStateOf(0) }
 
     // --- Видимость полосы: скролл или палец держат её на экране ----------
+    // Эффект и твин объявлены ДО любых ранних выходов: шкала обязана
+    // появиться на прокрутке, даже если сейчас она полностью погашена.
     var scrollActive by remember { mutableStateOf(false) }
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress) {
@@ -222,51 +253,103 @@ fun CategoryScrubber(
         onDispose { onActiveChange(false) }
     }
 
-    // --- Позиция списка по ЦЕНТРУ видимой области, а не по верхнему краю ---
-    // Раньше считался firstVisibleItemIndex, и индикатор отставал от того, на
-    // что смотрит пользователь, на 1–2 категории. Теперь опорная точка —
-    // середина экрана: на шкале горит та категория, чей заголовок в фокусе.
-    val visibleInfos = listState.layoutInfo.visibleItemsInfo
-    val totalLazyItems = listState.layoutInfo.totalItemsCount
-    // Середина окна просмотра в координатах LazyList: offsets элементов
-    // отсчитываются от viewportStartOffset, поэтому центр — их полусумма.
-    val viewportStart = listState.layoutInfo.viewportStartOffset
-    val viewportEnd = listState.layoutInfo.viewportEndOffset
-    val centerIndex = if (visibleInfos.isEmpty() || viewportEnd <= viewportStart) {
-        listState.firstVisibleItemIndex.toFloat()
-    } else {
-        val centerPx = (viewportStart + viewportEnd) / 2
-        val hit = visibleInfos.firstOrNull { info ->
-            centerPx in info.offset..(info.offset + info.size)
+    // --- Геометрия окна: всё чтение layoutInfo ушло из тела композиции ----
+    // Раньше viewportStart/End, totalItemsCount, canScrollForward и размер
+    // visibleItemsInfo читались прямо здесь. Каждое такое чтение — подписка
+    // на layoutInfo, а layoutInfo меняется на КАЖДОМ кадре флинга. Из-за
+    // этого композиция скроллера перезапускалась каждый кадр — отсюда лаг
+    // в 1–2 кадра и рывки линзы.
+    //
+    // Теперь окно читается только в snapshotFlow (геометрия рисуется через
+    // него) и в жесте (seekTo). Единственные значения, которые остаются
+    // состоянием композиции, — производные величины, обновляемые редко:
+    // число видимых элементов и позиция конца списка.
+
+    /**
+     * Позиция списка на линии фокуса в единицах Lazy-индекса, непрерывно
+     * внутри элемента. Читает layoutInfo напрямую — вызывается из
+     * `snapshotFlow`, где снимок уже сделан, а не из тела композиции.
+     *
+     * Если центр экрана попал в зазор между карточками (3.dp — обычное
+     * дело), он относится к концу предыдущего элемента
+     * (`lastOrNull { it.offset <= y }`), а не прыгает на первый видимый:
+     * иначе линза дёргалась бы назад на каждом зазоре.
+     */
+    fun readFocusPosition(): Float {
+        val info = listState.layoutInfo
+        val infos = info.visibleItemsInfo
+        if (infos.isEmpty() || info.viewportEndOffset <= info.viewportStartOffset) {
+            return listState.firstVisibleItemIndex.toFloat()
         }
-        val base = hit ?: visibleInfos.first()
-        val inside = ((centerPx - base.offset).toFloat() / base.size.coerceAtLeast(1))
+        val y = (info.viewportStartOffset + info.viewportEndOffset) * FOCUS
+        val base = infos.lastOrNull { it.offset <= y } ?: infos.first()
+        val inside = ((y - base.offset).toFloat() / base.size.coerceAtLeast(1))
             .coerceIn(0f, 1f)
-        base.index + inside
+        return base.index + inside
     }
-    val atEnd = !listState.canScrollForward && totalLazyItems > 0
-    // Конец списка — линза плавно доводится до 1.0f, не залипая на предпоследней.
-    val listPosition = if (atEnd) (totalLazyItems - 1).toFloat() else centerIndex
-    val idleFraction = if (atEnd) 1f else {
-        fractionForListPosition(listPosition, segments, totalLazyItems)
+
+    /**
+     * Текущая доля шкалы 0f..1f как снимок-состояние. Значение обновляется
+     * в snapshotFlow при каждом реальном изменении позиции списка — это
+     * единственная подписка на layoutInfo, и она нужна сразу трём
+     * потребителям: линзе, вибро и выноске.
+     */
+    val listFraction = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(listState, segments) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            val atEnd = !listState.canScrollForward && total > 0
+            if (atEnd) {
+                1f
+            } else {
+                fractionForListPosition(readFocusPosition(), segments, total)
+            }
+        }.collect { value -> listFraction.floatValue = value }
     }
-    // Сглаживание: центр экрана перескакивает между строками рывками, поэтому
-    // линза догоняет цель коротким твином, а не прыгает на строку вперёд.
-    // animateFloatAsState не держит кадровый цикл, когда цель стабильна.
-    val smoothFraction by animateFloatAsState(
-        targetValue = idleFraction,
-        animationSpec = tween(durationMillis = 160),
-        label = "scrubberIdleFraction"
-    )
 
-    // На зажатии линза строго под пальцем, иначе — за сглаженным центром.
-    val lensFraction = if (dragActive) dragFraction else smoothFraction
+    /**
+     * Доля видимого окна и число видимых элементов — меняются только при
+     * реальной смене набора элементов, а не на каждом кадре. `derivedStateOf`
+     * гасит промежуточные значения layoutInfo, поэтому композиция от них
+     * не перезапускается во время флинга.
+     */
+    val visibleCountState = remember(listState) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.size }
+    }
+    val totalItemsState = remember(listState) {
+        derivedStateOf { listState.layoutInfo.totalItemsCount }
+    }
+    val visibleCount = visibleCountState.value
+    val totalLazyItems = totalItemsState.value
 
-    // Доля видимого окна списка: высота линзы и заливка окна.
-    val viewportFraction = if (totalLazyItems <= 0) {
-        0.1f
-    } else {
-        (visibleInfos.size.toFloat() / totalLazyItems).coerceIn(0.03f, 0.5f)
+    // Пока палец на шкале — ведём по drag-доле, иначе по позиции списка.
+    val lensFraction: () -> Float = {
+        if (dragActive) dragFraction else listFraction.floatValue
+    }
+
+    // Для вибро/выноски нужен сектор, а не доля: derivedStateOf пересчитывает
+    // его только при реальной смене границы категории. dragActive читается
+    // в лямбде — состояние видит только этот пересчёт.
+    val sectorState = remember(segments) {
+        derivedStateOf {
+            sectorForFraction(
+                if (dragActive) dragFraction else listFraction.floatValue,
+                segments
+            )
+        }
+    }
+    val sector = sectorState.value
+
+    // Доля видимого окна списка: высота линзы и заливка окна. Оба входа
+    // приходят из derivedStateOf выше, поэтому пересчёт идёт только при
+    // реальной смене набора элементов.
+    val viewportFraction = remember(visibleCount, totalLazyItems) {
+        if (totalLazyItems <= 0) {
+            0.1f
+        } else {
+            (visibleCount.toFloat() / totalLazyItems).coerceIn(0.03f, 0.5f)
+        }
     }
 
     val geometry = remember(
@@ -276,8 +359,6 @@ fun CategoryScrubber(
     ) {
         buildGeometry(segments)
     }
-
-    val sector = sectorForFraction(lensFraction, segments)
 
     // Вибро и щелчок — на любой смене сектора: прокрутка, флинг, палец.
     var lastSector by remember { mutableIntStateOf(-1) }
@@ -298,153 +379,214 @@ fun CategoryScrubber(
     }
 
     val laneHeightPxState = rememberUpdatedState(laneHeightPx)
-    // Шкала интерактивна ровно пока она видна на экране: порог 0.05f ниже
-    // чувствительности глаза, но выше точки, где альфа уже точно нулевая.
-    // Пока шкала не проявилась, над списком нет ни одного перехватчика.
-    val laneInteractive = laneVisible || laneAlpha > 0.05f
 
-    /** Жест по вертикальной шкале: касание и ведение пальцем. */
-    fun moveToList(fraction: Float) {
-        dragFraction = fraction
+    /**
+     * Перемотка списка под палец с дробным offset.
+     *
+     * Считается от той же линии [FOCUS], что и [readFocusPosition]: позиция
+     * раскладывается на целый Lazy-индекс и долю внутри элемента, и offset
+     * ставит эту долю ровно на середину окна. Поэтому категория, которую
+     * палец держит на шкале, оказывается в фокусе, а не под верхним краем.
+     *
+     * Высота целевого элемента берётся из layoutInfo, если он уже на экране;
+     * иначе — средняя по видимым; иначе — высота окна (нейтральная оценка).
+     */
+    fun seekTo(fraction: Float) {
         val segs = segsState.value
-        val total = totalState.value
-        scope.launch {
-            scrollToFraction(
-                listState = listState,
-                segments = segs,
-                fraction = fraction,
-                totalLazyItems = total,
-                lastIndex = { lastScrolledIndex },
-                onIndex = { lastScrolledIndex = it }
-            )
+        val info = listState.layoutInfo
+        val total = info.totalItemsCount
+        if (segs.isEmpty() || total <= 0) return
+        val viewHeight = (info.viewportEndOffset - info.viewportStartOffset).toFloat()
+        if (viewHeight <= 0f) return
+        val focusOffset = viewHeight * FOCUS
+        val clamped = fraction.coerceIn(0f, 0.9999f)
+        segs.indices.forEach { index ->
+            val range = segmentRange(segs, index)
+            if (clamped >= range.start && clamped < range.endInclusive) {
+                val span = segmentSpan(segs, index, total)
+                val share = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+                val inside = ((clamped - range.start) / share).coerceIn(0f, 1f)
+                val position = segs[index].firstLazyIndex + inside * span
+                val targetIndex = position.toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
+                val withinItem = (position - targetIndex).coerceIn(0f, 1f)
+
+                val infos = info.visibleItemsInfo
+                val itemHeight = infos.firstOrNull { it.index == targetIndex }
+                    ?.size
+                    ?.toFloat()
+                    ?: if (infos.isNotEmpty()) {
+                        infos.sumOf { it.size }.toFloat() / infos.size
+                    } else {
+                        viewHeight
+                    }
+                // Дробная часть позиции превращается в дробный offset:
+                // 0.5 элемента = элемент поднят на половину своей высоты.
+                val scrollOffset = (focusOffset - withinItem * itemHeight).roundToInt()
+
+                if (targetIndex != lastScrolledIndex || scrollOffset != lastScrollOffset) {
+                    lastScrolledIndex = targetIndex
+                    lastScrollOffset = scrollOffset
+                    scope.launch {
+                        listState.scrollToItem(targetIndex, scrollOffset)
+                    }
+                }
+                return
+            }
         }
     }
+
+    // Дорожка дороже всего в покое: Box с подписями держит композицию даже
+    // при нулевой альфе. Поэтому при полностью погашенной шкале узел не
+    // участвует в композиции вовсе — но только после того, как отработали
+    // LaunchedEffect и твин выше: иначе шкала не появилась бы никогда.
+    val laneAttached = laneVisible || laneAlpha > 0.01f
+    val listScrollable = listState.canScrollForward || listState.canScrollBackward
+    val laneInteractive = laneAttached && listScrollable
 
     Box(modifier = modifier.fillMaxSize()) {
 
         if (style == ScrubberStyle.MINIMAL_TRACK) {
             // --- Е: горизонтальный трек у нижнего края, над кнопкой «Наверх».
-            val trackModifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(TrackStripHeight)
-                .graphicsLayer { alpha = laneAlpha }
-                .onSizeChanged { laneWidthPx = it.width }
-                // В покое невидимый трек не перехватывает касания списка.
-                .pointerInput(style, laneInteractive) {
-                    if (!laneInteractive) return@pointerInput
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
-                        dragActive = true
-                        lastScrolledIndex = -1
-                        val width = size.width.toFloat()
-                        fun fractionAt(x: Float): Float =
-                            (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        moveToList(fractionAt(down.position.x))
-                        try {
-                            drag(down.id) { change ->
-                                change.consume()
-                                moveToList(fractionAt(change.position.x))
+            if (laneAttached) {
+                val trackModifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(TrackStripHeight)
+                    .graphicsLayer { alpha = laneAlpha }
+                    .onSizeChanged { laneWidthPx = it.width }
+                    // pointerInput подключается только у видимого трека:
+                    // в покое над списком нет ни одного перехватчика.
+                    .then(
+                        if (laneInteractive) {
+                            Modifier.pointerInput(style, laneInteractive) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    dragActive = true
+                                    lastScrolledIndex = -1
+                                    lastScrollOffset = 0
+                                    val width = size.width.toFloat()
+                                    fun fractionAt(x: Float): Float =
+                                        (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    dragFraction = fractionAt(down.position.x)
+                                    seekTo(dragFraction)
+                                    try {
+                                        drag(down.id) { change ->
+                                            change.consume()
+                                            dragFraction = fractionAt(change.position.x)
+                                            seekTo(dragFraction)
+                                        }
+                                    } finally {
+                                        dragActive = false
+                                        lastScrolledIndex = -1
+                                    }
+                                }
                             }
-                        } finally {
-                            dragActive = false
-                            lastScrolledIndex = -1
+                        } else {
+                            Modifier
                         }
-                    }
-                }
-            // В покое трек погашен и не ловит касания: вертикальный свайп
-            // проходит в список, как и тап по кнопке «Наверх». Отдельного
-            // краевого триггера нет — он мешал нажатиям даже при скрытой
-            // шкале, поэтому трек возвращается только собственной прокруткой.
-            Box(trackModifier) {
-                Canvas(Modifier.fillMaxSize()) {
-                    drawMinimalTrack(
-                        geometry = geometry,
-                        lensFraction = lensFraction,
-                        viewportFraction = viewportFraction,
-                        measurer = textMeasurer
                     )
+                Box(trackModifier) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        drawMinimalTrack(
+                            geometry = geometry,
+                            lensFraction = lensFraction(),
+                            viewportFraction = viewportFraction,
+                            measurer = textMeasurer
+                        )
+                    }
                 }
             }
         } else {
             // --- А, Б, В, Г, Д, Ж: вертикальная полоса у правого края.
-            val laneModifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = railTopInset, bottom = RailBottomInset)
-                .fillMaxHeight()
-                .width(CategoryScrubberLaneWidth)
-                .graphicsLayer { alpha = laneAlpha }
-                .onSizeChanged {
-                    laneHeightPx = it.height
-                    laneWidthPx = it.width
-                }
-                // Жест активен только у видимой полосы: в покое скрытая
-                // шкала полностью пропускает касания к списку. Ключ включает
-                // laneInteractive, поэтому слой пересоздаётся на каждом
-                // переходе видимости и не держит старую лямбду.
-                .pointerInput(style, laneInteractive) {
-                    if (!laneInteractive) return@pointerInput
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
-                        dragActive = true
-                        lastScrolledIndex = -1
-                        val height = laneHeightPxState.value.coerceAtLeast(1)
-                        moveToList(yToFraction(down.position.y, height))
-                        var traveled = 0f
-                        try {
-                            drag(down.id) { change ->
-                                change.consume()
-                                traveled = max(traveled, abs(change.position.y - down.position.y))
-                                moveToList(yToFraction(change.position.y, height))
-                            }
-                        } finally {
-                            val wasTap = traveled < with(density) { 6.dp.toPx() }
-                            val tappedStyle = segsStyleTapJump(style)
-                            if (wasTap && tappedStyle) {
-                                // Ж: короткий тап переносит к центру категории строки.
-                                val padPx = with(density) { 13.dp.toPx() }
-                                val rows = rowCenters(
-                                    count = segsState.value.size,
-                                    heightPx = height.toFloat(),
-                                    padPx = padPx
-                                )
-                                val tapped = rows.indices.minByOrNull {
-                                    abs(rows[it] - down.position.y)
-                                } ?: 0
-                                val seg = segsState.value.getOrNull(tapped)
-                                if (seg != null) {
-                                    val span = segmentSpan(
-                                        segsState.value,
-                                        tapped,
-                                        totalState.value
-                                    )
-                                    val target = seg.firstLazyIndex + span / 2
-                                    scope.launch {
-                                        listState.scrollToItem(target.coerceAtLeast(0))
+            if (laneAttached) {
+                val laneModifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = railTopInset, bottom = RailBottomInset)
+                    .fillMaxHeight()
+                    .width(CategoryScrubberLaneWidth)
+                    .graphicsLayer { alpha = laneAlpha }
+                    .onSizeChanged {
+                        laneHeightPx = it.height
+                        laneWidthPx = it.width
+                    }
+                    // Жест живёт на узкой полосе 22.dp справа. Ширина отрисовки
+                    // остаётся прежней: подписи «Меток» и «Индекса» выходят
+                    // левее hit-зоны и не обрезаются.
+                    .then(
+                        if (laneInteractive) {
+                            Modifier.pointerInput(style, laneInteractive) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val laneW = size.width.toFloat()
+                                    val hitZone = with(density) { HIT_ZONE_WIDTH.toPx() }
+                                    if (laneW - down.position.x > hitZone) return@awaitEachGesture
+                                    down.consume()
+                                    dragActive = true
+                                    lastScrolledIndex = -1
+                                    lastScrollOffset = 0
+                                    val height = laneHeightPxState.value.coerceAtLeast(1)
+                                    dragFraction = yToFraction(down.position.y, height)
+                                    seekTo(dragFraction)
+                                    var traveled = 0f
+                                    try {
+                                        drag(down.id) { change ->
+                                            change.consume()
+                                            traveled = max(
+                                                traveled,
+                                                abs(change.position.y - down.position.y)
+                                            )
+                                            dragFraction = yToFraction(change.position.y, height)
+                                            seekTo(dragFraction)
+                                        }
+                                    } finally {
+                                        val wasTap = traveled < with(density) { 6.dp.toPx() }
+                                        val tappedStyle = segsStyleTapJump(style)
+                                        if (wasTap && tappedStyle) {
+                                            // Ж: короткий тап переносит к центру категории строки.
+                                            val padPx = with(density) { 13.dp.toPx() }
+                                            val rows = rowCenters(
+                                                count = segsState.value.size,
+                                                heightPx = height.toFloat(),
+                                                padPx = padPx
+                                            )
+                                            val tapped = rows.indices.minByOrNull {
+                                                abs(rows[it] - down.position.y)
+                                            } ?: 0
+                                            val seg = segsState.value.getOrNull(tapped)
+                                            if (seg != null) {
+                                                val span = segmentSpan(
+                                                    segsState.value,
+                                                    tapped,
+                                                    listState.layoutInfo.totalItemsCount
+                                                )
+                                                val target = seg.firstLazyIndex + span / 2
+                                                scope.launch {
+                                                    listState.scrollToItem(
+                                                        target.coerceAtLeast(0)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        dragActive = false
+                                        lastScrolledIndex = -1
                                     }
                                 }
                             }
-                            dragActive = false
-                            lastScrolledIndex = -1
+                        } else {
+                            Modifier
                         }
-                    }
-                }
-
-            // Пока шкала погашена, над правым краем экрана нет ни одного
-            // слоя с pointerInput: тапы доходят до карточек, кнопки `▴` и
-            // прокрутки без задержки. Шкала возвращается собственной
-            // прокруткой списка либо перетаскиванием, если она видна.
-            Box(laneModifier) {
-                Canvas(Modifier.fillMaxSize()) {
-                    drawScrubberStyle(
-                        style = style,
-                        geometry = geometry,
-                        lensFraction = lensFraction,
-                        viewportFraction = viewportFraction,
-                        measurer = textMeasurer
                     )
+                Box(laneModifier) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        drawScrubberStyle(
+                            style = style,
+                            geometry = geometry,
+                            lensFraction = lensFraction(),
+                            viewportFraction = viewportFraction,
+                            measurer = textMeasurer
+                        )
+                    }
                 }
             }
         }
@@ -453,17 +595,11 @@ fun CategoryScrubber(
         if (dragActive) {
             val calloutSegment = segments.getOrNull(sector)
             if (calloutSegment != null) {
-                // Дорожка начинается сразу под шапкой и консолью, поэтому
-                // выноска живёт в той же зоне: pointerPx считается от верха
-                // области скроллера с учётом верхнего отступа дорожки.
-                val laneH = laneHeightPx.toFloat().coerceAtLeast(1f)
-                val calloutH = calloutHeightPx.toFloat()
-                val topPx = with(density) {
-                    val railTop = railTopInset.toPx()
-                    val maxTop = (railTop + laneH - calloutH).coerceAtLeast(railTop)
-                    (railTop + lensFraction.coerceIn(0f, 1f) * laneH - calloutH * 0.5f)
-                        .coerceIn(railTop, maxTop)
-                }
+                // Выноска живёт в той же зоне, что и дорожка; её смещение
+                // читается в фазе размещения через лямбду offset — без
+                // рекомпозиции на каждый кадр перетаскивания.
+                val calloutH = calloutHeightPx
+                val railTopPx = with(density) { railTopInset.toPx() }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -473,9 +609,20 @@ fun CategoryScrubber(
                     ScrubberCallout(
                         current = calloutSegment,
                         next = segments.getOrNull(sector + 1),
-                        percent = (lensFraction * 100f).roundToInt(),
+                        percent = (dragFraction * 100f).roundToInt(),
                         modifier = Modifier
-                            .offset(y = with(density) { topPx.toDp() })
+                            .offset {
+                                val laneH = laneHeightPx.toFloat().coerceAtLeast(1f)
+                                val topPx = (
+                                    railTopPx +
+                                        dragFraction.coerceIn(0f, 1f) * laneH -
+                                        calloutH * 0.5f
+                                    ).coerceIn(
+                                    railTopPx,
+                                    (railTopPx + laneH - calloutH).coerceAtLeast(railTopPx)
+                                )
+                                IntOffset(0, topPx.roundToInt())
+                            }
                             .onSizeChanged { calloutHeightPx = it.height }
                     )
                 }
@@ -683,36 +830,6 @@ private fun yToFraction(y: Float, trackHeightPx: Int): Float {
     return (y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
 }
 
-/**
- * Доля шкалы → точная позиция списка. Палец внутри сектора ведёт список
- * по товарам этого сектора: firstLazyIndex + offsetInGroup.
- */
-private suspend fun scrollToFraction(
-    listState: LazyListState,
-    segments: List<CategorySegment>,
-    fraction: Float,
-    totalLazyItems: Int,
-    lastIndex: () -> Int,
-    onIndex: (Int) -> Unit
-) {
-    if (segments.isEmpty()) return
-    val clamped = fraction.coerceIn(0f, 0.9999f)
-    segments.indices.forEach { index ->
-        val range = segmentRange(segments, index)
-        if (clamped >= range.start && clamped < range.endInclusive) {
-            val span = segmentSpan(segments, index, totalLazyItems)
-            val share = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
-            val inside = ((clamped - range.start) / share).coerceIn(0f, 1f)
-            val position = segments[index].firstLazyIndex + inside * span
-            val targetIndex = position.toInt().coerceAtLeast(0)
-            if (targetIndex != lastIndex() && listState.layoutInfo.totalItemsCount > targetIndex) {
-                onIndex(targetIndex)
-                listState.scrollToItem(targetIndex)
-            }
-            return
-        }
-    }
-}
 
 // ============================================================================
 //  Цвета категорий
@@ -757,21 +874,27 @@ private fun DrawScope.drawScrubberStyle(
     }
 }
 
+/**
+ * Раскладка подписи без цвета и тени.
+ *
+ * `color` и `shadow` намеренно не входят в стиль: они не влияют ни на
+ * геометрию, ни на размеры, зато входят в ключ кэша [rememberTextMeasurer].
+ * Если передавать их здесь, каждая смена подсветки фокуса создавала бы новый
+ * `TextLayoutResult` и выбивала из кэша все остальные подписи. Вместо этого
+ * цвет и тень задаются в момент отрисовки — в [drawText] через `color`/
+ * `shadow` параметры или в самом стиле при отрисовке.
+ */
 private fun TextMeasurer.measureMono(
     text: String,
-    color: Color,
     size: androidx.compose.ui.unit.TextUnit,
     maxWidthPx: Float,
-    weight: FontWeight = FontWeight.Normal,
-    shadow: Shadow? = null
+    weight: FontWeight = FontWeight.Normal
 ): TextLayoutResult = measure(
     text = text,
     style = TextStyle(
-        color = color,
         fontSize = size,
         fontFamily = ArenaDesign.Mono,
-        fontWeight = weight,
-        shadow = shadow
+        fontWeight = weight
     ),
     maxLines = 1,
     overflow = TextOverflow.Ellipsis,
@@ -941,7 +1064,6 @@ private fun DrawScope.drawCompactTags(
         }
         val layout = measurer.measureMono(
             text = geometry.segments[index].railLabel,
-            color = color,
             size = 7.3.sp,
             maxWidthPx = maxText
         )
@@ -969,6 +1091,7 @@ private fun DrawScope.drawCompactTags(
         )
         drawText(
             textLayoutResult = layout,
+            color = color,
             topLeft = Offset(left + platePadH, top + platePadV)
         )
     }
@@ -1036,11 +1159,9 @@ private fun DrawScope.drawRadarRail(
         }
         val layout = measurer.measureMono(
             text = geometry.segments[index].railLabel,
-            color = color,
             size = size,
             maxWidthPx = maxLabel,
-            weight = if (isFocus) FontWeight.Bold else FontWeight.Normal,
-            shadow = shadow
+            weight = if (isFocus) FontWeight.Bold else FontWeight.Normal
         )
         // Плашка под подписью: веер не сливается с ценами товаров справа.
         val labelRight = axisX - 7.dp.toPx()
@@ -1052,6 +1173,8 @@ private fun DrawScope.drawRadarRail(
         )
         drawText(
             textLayoutResult = layout,
+            color = color,
+            shadow = shadow,
             topLeft = Offset(
                 labelRight - layout.size.width,
                 target - layout.size.height / 2f
@@ -1239,13 +1362,17 @@ private fun DrawScope.drawGlassCapsule(
         )
         val layout = measurer.measureMono(
             text = geometry.segments[index].railLabel,
-            color = color,
             size = 6.8.sp,
-            maxWidthPx = max(10f, maxWidth),
-            shadow = if (isFocus) Shadow(accent.copy(alpha = 0.4f), blurRadius = 8f) else null
+            maxWidthPx = max(10f, maxWidth)
         )
         drawText(
             textLayoutResult = layout,
+            color = color,
+            shadow = if (isFocus) {
+                Shadow(accent.copy(alpha = 0.4f), blurRadius = 8f)
+            } else {
+                null
+            },
             topLeft = Offset(textLeft, ys[index] - layout.size.height / 2f)
         )
     }
@@ -1330,11 +1457,9 @@ private fun DrawScope.drawFanStrips(
         val color = if (isFocus) ArenaDesign.TextPrimary else ArenaDesign.TextMuted
         val layout = measurer.measureMono(
             text = geometry.segments[index].railLabel,
-            color = color.copy(alpha = if (isFocus) 1f else 0.75f),
             size = if (isFocus) 10.sp else 8.5.sp,
             maxWidthPx = maxLabel,
-            weight = if (isFocus) FontWeight.Bold else FontWeight.Normal,
-            shadow = if (isFocus) Shadow(accent.copy(alpha = 0.4f), blurRadius = 10f) else null
+            weight = if (isFocus) FontWeight.Bold else FontWeight.Normal
         )
         // Та же плашка, что в «Радаре»: подпись поверх полосок товаров
         // и ценников читается без «просвечивания» белых цифр.
@@ -1347,6 +1472,12 @@ private fun DrawScope.drawFanStrips(
         )
         drawText(
             textLayoutResult = layout,
+            color = color.copy(alpha = if (isFocus) 1f else 0.75f),
+            shadow = if (isFocus) {
+                Shadow(accent.copy(alpha = 0.4f), blurRadius = 10f)
+            } else {
+                null
+            },
             topLeft = Offset(
                 labelRight - layout.size.width,
                 target - layout.size.height / 2f
@@ -1431,23 +1562,23 @@ private fun DrawScope.drawBarMap(
         }
         val layout = measurer.measureMono(
             text = segment.railLabel,
-            color = labelColor,
             size = 6.9.sp,
             maxWidthPx = labelMax,
             weight = if (isFocus) FontWeight.Bold else FontWeight.Normal
         )
         drawText(
             textLayoutResult = layout,
+            color = labelColor,
             topLeft = Offset(2.dp.toPx(), ys[index] - layout.size.height / 2f)
         )
         val number = measurer.measureMono(
             text = segment.itemCount.toString(),
-            color = if (isFocus) accent else ArenaDesign.TextMuted.copy(alpha = 0.65f),
             size = 6.4.sp,
             maxWidthPx = 14.dp.toPx()
         )
         drawText(
             textLayoutResult = number,
+            color = if (isFocus) accent else ArenaDesign.TextMuted.copy(alpha = 0.65f),
             topLeft = Offset(
                 w - 30.dp.toPx(),
                 ys[index] - number.size.height / 2f
@@ -1536,27 +1667,27 @@ private fun DrawScope.drawIndexPanel(
         }
         val label = measurer.measureMono(
             text = geometry.segments[index].railLabel,
-            color = if (isFocus) ArenaDesign.TextPrimary else ArenaDesign.TextMuted,
             size = 7.2.sp,
             maxWidthPx = maxLabel,
             weight = if (isFocus) FontWeight.SemiBold else FontWeight.Normal
         )
         drawText(
             textLayoutResult = label,
+            color = if (isFocus) ArenaDesign.TextPrimary else ArenaDesign.TextMuted,
             topLeft = Offset(panelLeft + 15.dp.toPx(), centerY - label.size.height / 2f)
         )
         val number = measurer.measureMono(
             text = geometry.segments[index].itemCount.toString(),
-            color = if (isFocus) {
-                accent.copy(alpha = 0.9f)
-            } else {
-                ArenaDesign.TextMuted.copy(alpha = 0.6f)
-            },
             size = 6.6.sp,
             maxWidthPx = 12.dp.toPx()
         )
         drawText(
             textLayoutResult = number,
+            color = if (isFocus) {
+                accent.copy(alpha = 0.9f)
+            } else {
+                ArenaDesign.TextMuted.copy(alpha = 0.6f)
+            },
             topLeft = Offset(
                 panelRight - 6.dp.toPx() - number.size.width,
                 centerY - number.size.height / 2f
@@ -1636,7 +1767,6 @@ private fun DrawScope.drawMinimalTrack(
     val segment = geometry.segments.getOrNull(focus) ?: return
     val layout = measurer.measureMono(
         text = segment.railLabel,
-        color = ArenaDesign.TextPrimary,
         size = 8.sp,
         maxWidthPx = 90.dp.toPx(),
         weight = FontWeight.SemiBold
@@ -1645,6 +1775,7 @@ private fun DrawScope.drawMinimalTrack(
         .coerceIn(left, max(left, right - layout.size.width))
     drawText(
         textLayoutResult = layout,
+        color = ArenaDesign.TextPrimary,
         topLeft = Offset(labelX, trackY - 22.dp.toPx())
     )
 }

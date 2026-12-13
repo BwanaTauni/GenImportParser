@@ -20,12 +20,27 @@ import java.util.Locale
 
 private const val CSV_SEPARATOR = ';'
 
-/** Экранирование значения для CSV с разделителем «;». */
+/**
+ * Символы, с которых Excel и LibreOffice начинают вычисление формулы:
+ * значение товара с таким первым символом при открытии CSV исполнилось бы
+ * как формула — классическая CSV-инъекция.
+ */
+private val FORMULA_PREFIXES = setOf('=', '+', '-', '@')
+
+/**
+ * Экранирование значения для CSV с разделителем «;».
+ *
+ * Защита от инъекций: если значение начинается с `=`, `+`, `-` или `@`,
+ * перед ним ставится апостроф — Excel показывает такой текст как есть,
+ * а не вычисляет его. Проверка идёт до кавычек, чтобы префикс попал
+ * внутрь квотированного поля, а не оказался снаружи.
+ */
 fun csvEscape(value: Any?): String {
-    val text = value?.toString().orEmpty()
+    val raw = value?.toString().orEmpty()
+    val text = if (raw.isNotEmpty() && raw[0] in FORMULA_PREFIXES) "'" + raw else raw
     val mustQuote = text.any { it == '"' || it == CSV_SEPARATOR || it == '\n' || it == '\r' }
     return if (mustQuote) {
-        "\"${text.replace("\"", "\"\"")}\""
+        "\"" + text.replace("\"", "\"\"") + "\""
     } else {
         text
     }

@@ -69,6 +69,9 @@ object CatalogConfig {
     const val BASE_URL = "https://b.genimport.org/"
     const val DB_FILE_NAME = "catalog_db.json"
     const val DB_TMP_FILE_NAME = "catalog_db.json.tmp"
+
+    /** Резервная копия базы: снимается перед каждой атомарной записью. */
+    const val DB_BAK_FILE_NAME = "catalog_db.json.bak"
     const val PAGE_SIZE = 100
     const val REQUEST_DELAY_MS = 300L
     const val TIMEOUT_MS = 15_000
@@ -240,15 +243,24 @@ object CatalogStorage {
     private fun tempFile(context: Context): File =
         File(context.filesDir, CatalogConfig.DB_TMP_FILE_NAME)
 
+    /** Резервная копия предыдущей удачной базы. */
+    private fun backupFile(context: Context): File =
+        File(context.filesDir, CatalogConfig.DB_BAK_FILE_NAME)
+
     /**
      * Читает базу, нормализует отсутствующие поля и при необходимости
-     * прогоняет товары через классификатор магазина. Если основной файл
-     * повреждён, пытается восстановиться из .tmp.
+     * прогоняет товары через классификатор магазина.
+     *
+     * Порядок восстановления при повреждении основного файла:
+     *  1. `catalog_db.json.bak` — снимок предыдущей удачной записи;
+     *  2. `catalog_db.json.tmp` — недописанный хвост последнего сохранения.
+     * Если не читается ни один, возвращается пустой список — вызывающий код
+     * трактует это как первый запуск и наполняет базу заново.
      */
     fun load(context: Context): List<Product> = synchronized(lock) {
         val target = databaseFile(context)
         if (!target.exists()) {
-            recoverFromTemp(context)
+            recoverFromBackup(context).ifEmpty { recoverFromTemp(context) }
         } else {
             try {
                 val parsed: MutableList<ProductJson>? =
@@ -260,8 +272,26 @@ object CatalogStorage {
                 if (migrated != loaded) save(context, migrated)
                 migrated
             } catch (e: Exception) {
-                recoverFromTemp(context)
+                recoverFromBackup(context).ifEmpty { recoverFromTemp(context) }
             }
+        }
+    }
+
+    /**
+     * Читает резервную копию. Возвращает пустой список, если файла нет
+     * или он тоже повреждён — тогда вызывающий пробует `.tmp`.
+     */
+    private fun recoverFromBackup(context: Context): List<Product> {
+        val bak = backupFile(context)
+        if (!bak.exists()) return emptyList()
+        return try {
+            val parsed: MutableList<ProductJson>? =
+                gson.fromJson(bak.readText(Charsets.UTF_8), jsonListType)
+            parsed.orEmpty()
+                .map { json -> migrate(json.toProduct()) }
+                .filter { product -> product.url.isNotBlank() }
+        } catch (e: Exception) {
+            emptyList()
         }
     }
 
@@ -311,7 +341,14 @@ object CatalogStorage {
         )
     }
 
-    /** Атомарная запись: catalog_db.json.tmp -> flush() -> renameTo(catalog_db.json). */
+    /**
+     * Атомарная запись: `catalog_db.json.tmp` -> flush() -> renameTo(`catalog_db.json`).
+     *
+     * Перед перезаписью снимается резервная копия `catalog_db.json.bak`, но
+     * только если текущий файл сейчас валидно читается: непустой и парсится
+     * как список товаров. Иначе бэкапом стал бы уже битый файл, и спасать
+     * было бы нечего — в этом случае старый `.bak` остаётся нетронутым.
+     */
     fun save(context: Context, products: List<Product>) {
         synchronized(lock) {
             val target = databaseFile(context)
@@ -321,9 +358,44 @@ object CatalogStorage {
                 writer.write(json)
                 writer.flush()
             }
+            // Снимок делается ДО rename: после него старых данных уже нет.
+            if (isReadableDatabase(target)) {
+                copyToBackup(target, backupFile(context))
+            }
             if (!tmp.renameTo(target)) {
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+        }
+    }
+
+    /**
+     * Годится ли файл в резервную копию: существует, непустой и парсится
+     * как список записей. Пустой массив `[]` — валидная база (каталог
+     * очищен пользователем), он тоже копируется.
+     */
+    private fun isReadableDatabase(file: File): Boolean {
+        if (!file.exists() || file.length() == 0L) return false
+        val text = try {
+            file.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            return false
+        }
+        if (text.isBlank()) return false
+        return try {
+            // `null` — не база: файл содержит литерал null или мусор.
+            // Пустой список `[]` — валидная, просто очищенная база.
+            gson.fromJson<MutableList<ProductJson>>(text, jsonListType) != null
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Копирование базы в `.bak`; ошибка копирования не должна ломать сохранение. */
+    private fun copyToBackup(source: File, backup: File) {
+        try {
+            source.copyTo(backup, overwrite = true)
+        } catch (ignored: Exception) {
+            // Нет места или файл занят: пишем без резервной копии, но не падаем.
         }
     }
 

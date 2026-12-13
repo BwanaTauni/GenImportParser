@@ -42,10 +42,10 @@ import kotlin.random.Random
  * Хост живого фона: калибровка сенсора «телефон в руке», шина движения,
  * состояние касаний, общий цикл кадров и витрина превью для настроек.
  *
- * В v2.0 осталось три фона — «Созвездия», «Поток» и «Квантовая решётка».
- * Движки лежат в соседних файлах (EnginesClassic / EnginesAdvanced) и
- * подключены к одному `when`: смена стиля не пересоздаёт сенсор и цикл
- * кадров, а лишь подменяет движок.
+ * В v2.1 осталось четыре фона — «Созвездия», «Поток», «Модульное поле»
+ * и «Сеть». Движки лежат в соседних файлах (EnginesClassic для первой
+ * пары, EnginesAdvanced для второй) и подключены к одному `when`: смена
+ * стиля не пересоздаёт сенсор и цикл кадров, а лишь подменяет движок.
  */
 
 /**
@@ -623,62 +623,14 @@ fun ParticleBackground(
         touchRadiusPx
     ) {
         when (AppSettings.backgroundStyle) {
-            // --- Базовая тройка -------------------------------------------
+            // --- Финальная четвёрка v2.1 -----------------------------------
             BackgroundStyle.CONSTELLATIONS -> constellations()
 
             BackgroundStyle.FLOW -> FlowEngine(motion, flowParticleCount)
 
-            BackgroundStyle.QUANTUM_GRID -> QuantumGridEngine(motion)
-
-            // --- Лаборатория: пак 1 (5 движков) -----------------------------
-            BackgroundStyle.BUILD_TRACE -> BuildTraceEngine(motion)
-
-            BackgroundStyle.GAUSSIAN_FLOW -> GaussianFlowEngine(motion)
-
-            BackgroundStyle.WAVE_SOLVER -> WaterWaveEngine(motion)
-
-            BackgroundStyle.SYNTAX_TREE -> SyntaxTreeEngine(motion)
-
-            BackgroundStyle.PHASE_FIELD -> PhaseFieldEngine(motion)
-
-            // --- Лаборатория: пак 2 (8 движков) -----------------------------
-            BackgroundStyle.AURORA -> AuroraEngine(motion)
-
-            BackgroundStyle.GAUSSIAN_VORTEX -> GaussianVortexEngine(motion)
-
-            BackgroundStyle.VOLUMETRIC_MIST -> VolumetricMistEngine(motion)
-
-            BackgroundStyle.DISTRIBUTED_NETWORK -> DistributedNetworkEngine(motion)
-
-            BackgroundStyle.RIPPLE_SURFACE -> RippleSurfaceEngine(motion)
-
             BackgroundStyle.BUILD_FIELD -> BuildFieldEngine(motion)
 
-            BackgroundStyle.MERCURY_MEMBRANE -> MercuryMembraneEngine(motion)
-
-            BackgroundStyle.TOPOGRAPHIC_CONTOUR -> TopographicContourEngine(motion)
-
-            // --- Лаборатория: пак 3 (8 CPU-движков на общей симуляции) -----
-            BackgroundStyle.LIVING_SLICE -> LivingSliceEngine(motion)
-
-            BackgroundStyle.FRACTURE -> FractureEngine(motion)
-
-            BackgroundStyle.FILTER -> FilterEngine(motion)
-
-            BackgroundStyle.SPECIMEN -> SpecimenEngine(motion)
-
-            BackgroundStyle.PLATES -> PlatesEngine(motion)
-
-            BackgroundStyle.SEDIMENT -> SedimentEngine(motion)
-
-            BackgroundStyle.PRESSURE_MEMORY -> PressureMemoryEngine(motion)
-
-            BackgroundStyle.REACTIVE_LAYER -> ReactiveLayerEngine(motion)
-
-            // --- Лаборатория: AGSL-шейдеры (API 33+, CPU-фолбэк ниже) ------
-            BackgroundStyle.EXPOSURE -> ExposureEngine(motion)
-
-            BackgroundStyle.PHASE_SHIFT -> PhaseShiftEngine(motion)
+            BackgroundStyle.DISTRIBUTED_NETWORK -> DistributedNetworkEngine(motion)
         }
     }
 

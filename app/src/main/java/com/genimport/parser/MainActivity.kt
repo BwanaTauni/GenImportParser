@@ -1075,6 +1075,7 @@ fun GenImportParserScreen(modifier: Modifier = Modifier) {
                         if (childExpanded) {
                             renderTechnicalLevel(
                                 group = group,
+                                subCategory = childName,
                                 indent = 18.dp,
                                 products = sortedChild,
                                 archiveMode = archiveMode,
@@ -1089,6 +1090,7 @@ fun GenImportParserScreen(modifier: Modifier = Modifier) {
                     val ungraded = bySubCategory[null].orEmpty()
                     renderTechnicalLevel(
                         group = group,
+                        subCategory = null,
                         indent = 0.dp,
                         products = ungraded,
                         archiveMode = archiveMode,
@@ -1289,6 +1291,7 @@ fun GenImportParserScreen(modifier: Modifier = Modifier) {
  */
 private fun LazyListScope.renderTechnicalLevel(
     group: String,
+    subCategory: String?,
     indent: Dp,
     products: List<Product>,
     archiveMode: Boolean,
@@ -1302,7 +1305,7 @@ private fun LazyListScope.renderTechnicalLevel(
         val sortedSub = subProducts.sortedByDescending { it.discountPercent }
         if (sortedSub.size == 1) {
             val singleItem = sortedSub.first()
-            item(key = "single-$group|$subName|${singleItem.url}") {
+            item(key = "single-$group|${subCategory ?: ""}|$subName|${singleItem.url}") {
                 CompactProductRow(
                     product = singleItem,
                     archiveMode = archiveMode,
@@ -1312,7 +1315,7 @@ private fun LazyListScope.renderTechnicalLevel(
         } else {
             // Подгруппу раскрывает сама строка SubGroupRow через свой state-хуки,
             // поэтому здесь используется только компактная строка со счётчиком.
-            item(key = "sub-$group|$subName") {
+            item(key = "sub-$group|${subCategory ?: ""}|$subName") {
                 TechnicalSubGroupRow(
                     name = subName,
                     products = sortedSub,

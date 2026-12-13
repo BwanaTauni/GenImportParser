@@ -69,51 +69,39 @@ app/src/main/java/com/genimport/parser/
 │                                                FadingText, ExpandArrow, TrashIcon,
 │                                                CompactChip, QuietChip.
 │
-├── ui/backgrounds/                              ЖИВЫЕ ФОНЫ (26 штук в 7 файлах)
-│   ├── BackgroundHost.kt                    762  SensorDrift (калибровка «телефон в руке»),
+├── ui/backgrounds/                              ЖИВЫЕ ФОНЫ (4 штуки в 3 файлах)
+│   ├── BackgroundHost.kt                    746  SensorDrift (калибровка «телефон в руке»),
 │   │                                            BackgroundMotion (шина), ParticleTouchState,
 │   │                                            ParticleField, ParticleBackground
-│   │                                            и диспетчер всех 26 движков через when.
-│   ├── EnginesClassic.kt                    291  ConstellationsEngine (точечное поле
+│   │                                            и диспетчер всех четырёх движков через when.
+│   ├── EnginesClassic.kt                    294  ConstellationsEngine (точечное поле
 │   │                                            с линиями связи) и FlowEngine (400 частиц
 │   │                                            в синус-поле, пути предвыделены).
-│   ├── EnginesAdvanced.kt                   495  QuantumGridEngine (матрица 21×31 на весь
-│   │                                            экран) + BackgroundPreviewThumb
-│   │                                            и drawBackgroundPreview: 26 веток
-│   │                                            миниатюр 36×24 dp.
-│   ├── EnginesLabPack1.kt                   996  5 движков: BuildTrace, GaussianFlow,
-│   │                                            WaterWave, SyntaxTree, PhaseField
-│   │                                            + их превью.
-│   ├── EnginesLabPack2.kt                 1 518  8 движков: Aurora, GaussianVortex,
-│   │                                            VolumetricMist, DistributedNetwork,
-│   │                                            RippleSurface, BuildField,
-│   │                                            MercuryMembrane, TopographicContour.
-│   ├── EnginesLabPack3.kt                   422  8 CPU-движков на общей симуляции 48×96
-│   │                                            (один Bitmap на движок, шаг адаптируется
-│   │                                            к времени кадра): LivingSlice, Fracture,
-│   │                                            Filter, Specimen, Plates, Sediment,
-│   │                                            PressureMemory, ReactiveLayer.
-│   └── EnginesShader.kt                     524  2 AGSL-шейдера: ExposureEngine,
-│                                                PhaseShiftEngine. API 33+ — RuntimeShader,
-│                                                ниже — CPU-фолбэк на drawCircle/drawPath.
+│   └── EnginesAdvanced.kt                   600  BuildFieldEngine (модульное поле) и
+│                                                DistributedNetworkEngine (сеть) +
+│                                                BackgroundPreviewThumb и
+│                                                drawBackgroundPreview: 4 ветки
+│                                                миниатюр 36×24 dp.
 │
 ├── ui/components/                               КОМПОНЕНТЫ КАТАЛОГА
-│   ├── CategoryScrubber.kt                1 856  Тактильная скроллер-карта на 7 стилей
+│   ├── CategoryScrubber.kt                1 987  Тактильная скроллер-карта на 7 стилей
 │   │                                            (Радар, Метки, Стекло-карта, Веер,
 │   │                                            Бар-карта, Минимал, Индекс)
 │   │                                            + плавающая кнопка ScrollToTopButton.
-│   └── CatalogCards.kt                      677  GroupHeader, SubCategoryHeader,
+│   └── CatalogCards.kt                      735  GroupHeader, SubCategoryHeader,
 │                                                SubGroupRow, TechnicalSubGroupRow,
 │                                                CompactProductRow, FullTextPlate,
 │                                                DiscountBadge, CompactTag, openUrl.
 │
-└── ui/dialogs/AppDialogs.kt               1 319  Все окна: ArenaDialogFrame,
-                                                 SettingsDialog (4 блока + скользящий
-                                                 лоток), GroupManagerDialog,
-                                                 GroupPickerDialog, OtaUpdateDialog.
+└── ui/dialogs/AppDialogs.kt               1 401  Все окна: ArenaDialogFrame (тап вне
+                                                  окна закрывает), ArenaDialogHeader
+                                                  (рельефная шапка вне скролла),
+                                                  SettingsDialog (4 блока + стеклянная
+                                                  линза лотков), GroupManagerDialog,
+                                                  GroupPickerDialog, OtaUpdateDialog.
 ```
 
-**Итого:** 22 файла, 14 274 строки.
+**Итого:** 18 файлов, 11 290 строк.
 
 ### Правила зависимостей
 
@@ -238,9 +226,10 @@ EventConsole(
                        ▲
                        │  выбирается один раз на стиль
             when (AppSettings.backgroundStyle) {
-                CONSTELLATIONS -> ConstellationsEngine(...)
-                FLOW           -> FlowEngine(...)
-                QUANTUM_GRID   -> QuantumGridEngine(motion)
+                CONSTELLATIONS      -> ConstellationsEngine(...)
+                FLOW                -> FlowEngine(...)
+                BUILD_FIELD         -> BuildFieldEngine(...)
+                DISTRIBUTED_NETWORK -> DistributedNetworkEngine(...)
             }
 ```
 
@@ -388,49 +377,34 @@ object CatalogConfig {
 
 ---
 
-## 4. Галерея фонов: 26 движков
+## 4. Галерея фонов: 4 движка
 
 Все фоны подчиняются одному контракту и одной шине движения, поэтому
 добавление нового концепта не требует трогать ядро.
 
-| Пак | Файл | Фоны |
-|---|---|---|
-| Базовые | `EnginesClassic.kt`, `EnginesAdvanced.kt` | Созвездия (по умолчанию), Поток, Квантовая решётка |
-| Пак 1 | `EnginesLabPack1.kt` | Трасса сборки, Диффузия, Изолинии волн, Синтаксис, Фаза |
-| Пак 2 | `EnginesLabPack2.kt` | Сияние, Гауссов поток, Туман, Сеть, Рябь поверхности, Модульное поле, Ртуть, Рельеф |
-| Пак 3 | `EnginesLabPack3.kt` | Живой срез, Излом, Фильтр, Препарат, Пластинки, Осадок, Память давления, Реактивный слой |
-| Шейдеры | `EnginesShader.kt` | Экспозиция, Фазовый сдвиг |
+| Файл | Фоны |
+|---|---|
+| `EnginesClassic.kt` | Созвездия (по умолчанию), Поток |
+| `EnginesAdvanced.kt` | Модульное поле, Сеть |
 
-### Четыре техники рендера
+Любой неизвестный или удалённый в v2.1 стиль при чтении настроек
+мигрирует в `CONSTELLATIONS` — так старые установки не падают
+на пустом фоне (`RETIRED_BACKGROUND_STYLES` в `AppSettings.kt`).
 
-Проект намеренно держит в одной галерее четыре разных подхода — это
-полигон для сравнения на живом железе.
+### Техники рендера
 
-1. **Прямая отрисовка собранных путей** (базовые + паки 1–2). Состояние
-   считается в `update()`, геометрия собирается в предвыделенные `Path`
-   и уходит в `drawPath`. Между кадрами не создаётся ни одного объекта.
+Проект держит два подхода для сравнения на живом железе.
 
-2. **Поле с marching squares** (`GaussianFlowEngine`,
-   `TopographicContourEngine`, `PhaseFieldEngine`). Поле высот считается
-   на сетке, изолинии собираются в один путь по уровням. Ключевая деталь —
-   `appendIsoContours`: поля и массив `Path` принадлежат движку, функция
-   только наполняет их заново.
+1. **Прямая отрисовка собранных путей** (`ConstellationsEngine`,
+   `FlowEngine`, `BuildFieldEngine`, `DistributedNetworkEngine`).
+   Состояние считается в `update()`, геометрия собирается в предвыделенные
+   `Path` и уходит в `drawPath`. Между кадрами не создаётся ни одного объекта.
 
-3. **CPU-симуляция в Bitmap** (пак 3). Восемь движков делят один класс
-   `Pack03Engine` с полем 48 × 96. Симуляция пишет `IntArray` пикселей,
-   заливает в `Bitmap` и растягивает на экран через `nativeCanvas`.
-   Шаг симуляции адаптируется к измеренному времени кадра: если телефон
-   не тянет, разрешение падает само, а картинка не рвётся. Реактивный
-   слой дополнительно прогоняет reaction-diffusion.
+2. **Мягкие ореолы поверх путей** (`BuildFieldEngine`). Квадраты сетки
+   рисуются заливкой на 12–18 %, поверх — тонкий контур: свечение
+   из палитры `glow`, без отдельного blur-прохода и без Bitmap.
 
-4. **AGSL-шейдер с CPU-фолбэком** (`EnginesShader.kt`). На API 33+
-   `RuntimeShader` + `ShaderBrush` рисуют кадр одним `drawRect`, вся
-   математика на GPU. На API 26–32 шейдера нет, и включается ручной
-   фолбэк: тот же узор пятен/фасеток рисуется `drawCircle`/`drawPath`
-   по предвычисленным массивам состояния. Цвета в шейдер уходят
-   uniform-ами из палитры, `glow` тоже — неоновая тема усиливает ореол.
-
-### Общие требования (проверены во всех 26)
+### Общие требования (проверены во всех 4)
 
 - **60 FPS, ноль аллокаций в `draw()`:** все буферы, `Path`, `Stroke`
   и массивы живут в полях класса; в кадре только `reset()` и запись.
@@ -440,7 +414,7 @@ object CatalogConfig {
   все радиусы и толщины умножаются на `k`.
 - **Сенсоры только через шину:** ни один движок не обращается
   к `SensorManager`; калибровка 15 кадров «телефон в руке» действует
-  одинаково для всех 26.
+  одинаково для всех четырёх фонов.
 - **Безопасность первого кадра:** `update()` может прийти до `resize()`,
   поэтому `draw()` каждого движка начинается с
   `if (width <= 0f || height <= 0f) return`.
@@ -487,7 +461,7 @@ BackgroundStyle.NEW_CONCEPT -> MyConceptEngine(motion)
 
 ## 6. Сборка и релиз
 
-Версия приходит из GitHub Actions: `versionName = "2.0.<GITHUB_RUN_NUMBER>"`,
+Версия приходит из GitHub Actions: `versionName = "2.1.<GITHUB_RUN_NUMBER>"`,
 `versionCode` — тот же номер прогона. OTA-апдейтер сравнивает
 `BuildConfig.VERSION_CODE` с маркером `BUILD_CODE` в теле релиза.
 

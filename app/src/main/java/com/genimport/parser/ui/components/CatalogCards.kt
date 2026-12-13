@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -327,6 +330,13 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
             .padding(horizontal = 10.dp)
             .animateContentSize()
     ) {
+        /*
+         * Порядок элементов слева направо (v2.1):
+         *   [Звезда]  [Заголовок + подпись]  [▣ Архив]  [Цена]
+         * Кнопка архива переехала левее цены и встала по центру высоты
+         * плашки: справа у строки живёт дорожка скроллера-карты шириной
+         * 88.dp, и кнопка, стоящая последней, оказывалась под ней.
+         */
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -336,19 +346,36 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
                     onClick = { actions.onTap(product) },
                     onLongClick = { actions.onSelectGroup(product) }
                 )
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (product.isFavorite) "★" else "☆",
-                color = if (product.isFavorite) ArenaDesign.Gold
-                else ArenaDesign.TextMuted.copy(alpha = contentAlpha),
-                fontSize = 14.sp,
+            // Звезда избранного: иконка 18.dp в зоне нажатия 28.dp,
+            // строго по вертикальному центру строки.
+            Box(
                 modifier = Modifier
+                    .size(28.dp)
                     .alpha(contentAlpha)
-                    .clickable { actions.onFavorite(product) }
-                    .padding(end = 6.dp)
-            )
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) { actions.onFavorite(product) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (product.isFavorite) "★" else "☆",
+                    color = if (product.isFavorite) {
+                        ArenaDesign.Gold
+                    } else {
+                        ArenaDesign.TextMuted.copy(alpha = contentAlpha)
+                    },
+                    fontSize = 18.sp,
+                    fontFamily = ArenaDesign.Mono,
+                    maxLines = 1
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+
             // Метка «новинка»/«снижение цены» — перед названием, чтобы не съедать заголовок.
             if (actions.tag == RowTag.NEW) {
                 CompactTag(
@@ -363,7 +390,12 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
                     onClick = { actions.onLongPress(product) }
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
+
+            // Заголовок и подстрочник: плотный зазор 1.dp, без воздушных полей.
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
                 FadingText(
                     text = product.title,
                     color = ArenaDesign.TextPrimary.copy(alpha = contentAlpha),
@@ -388,9 +420,12 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
                     )
                 }
             }
+
             ExpandArrow(onClick = { actions.onShowFull(product) })
+
             DiscountBadge(product.discountPercent)
-            // Метка статуса — рядом с ценой: архив, «нет в наличии», иначе ничего.
+
+            // Метка статуса — левее цены: архив, «нет в наличии», иначе ничего.
             if (actions.tag == RowTag.ARCHIVED) {
                 CompactTag(
                     text = "В АРХИВЕ",
@@ -404,21 +439,22 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
                     onClick = { actions.onLongPress(product) }
                 )
             }
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = formatPrice(product.currentPrice),
-                color = ArenaDesign.Accent.copy(alpha = contentAlpha),
-                fontSize = 11.sp,
-                fontFamily = ArenaDesign.Mono,
-                maxLines = 1
-            )
-            Spacer(Modifier.width(6.dp))
+
+            /*
+             * Действие строки — ЛЕВЕЕ цены (v2.1). Раньше блок стоял
+             * последним и уезжал под дорожку скроллер-карты справа.
+             * Высота плашки 54.dp, внутренние поля 5.dp => зона 28.dp
+             * встаёт ровно по центру благодаря Row(verticalAlignment).
+             */
+            Spacer(Modifier.width(4.dp))
             when {
                 actions.newMode -> Box(
                     modifier = Modifier
-                        .width(26.dp)
-                        .height(30.dp)
-                        .clickable { actions.onDismissNew(product) },
+                        .size(28.dp)
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() }
+                        ) { actions.onDismissNew(product) },
                     contentAlignment = Alignment.Center
                 ) {
                     TrashIcon()
@@ -432,19 +468,32 @@ internal fun CompactProductRow(product: Product, archiveMode: Boolean, actions: 
                 )
                 else -> Box(
                     modifier = Modifier
-                        .width(26.dp)
-                        .height(30.dp)
-                        .clickable { actions.onArchive(product) },
+                        .size(28.dp)
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() }
+                        ) { actions.onArchive(product) },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "▣",
                         color = ArenaDesign.TextMuted,
-                        fontSize = 14.sp,
-                        fontFamily = ArenaDesign.Mono
+                        fontSize = 17.sp,
+                        fontFamily = ArenaDesign.Mono,
+                        maxLines = 1
                     )
                 }
             }
+            Spacer(Modifier.width(6.dp))
+
+            // Цена — самая правая текстовая колонка.
+            Text(
+                text = formatPrice(product.currentPrice),
+                color = ArenaDesign.Accent.copy(alpha = contentAlpha),
+                fontSize = 11.sp,
+                fontFamily = ArenaDesign.Mono,
+                maxLines = 1
+            )
         }
         AnimatedVisibility(
             visible = actions.fullOpen,

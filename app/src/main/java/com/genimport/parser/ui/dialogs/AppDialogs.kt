@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,7 +33,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,9 +42,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,90 +77,190 @@ import com.genimport.parser.ui.theme.QuietChip
  */
 
 /**
- * Каркас любого окна на экране: компактная плоская карточка ArenaDesign
+ * Каркас любого окна на экране: компактная карточка ArenaDesign
  * в `androidx.compose.ui.window.Dialog` вместо системного AlertDialog.
  *
- * У системного диалога — огромная нижняя полоса кнопок и лишние отступы,
- * у нашего — строгая технологичная плашка: рамка 1.dp по цвету границы,
- * углы ArenaDesign.Shape без «двойного» скругления системной подложки
- * (она отключена через `usePlatformDefaultWidth = false`).
+ * Устройство (v2.1):
+ *  1. внешний слой — затемнение на весь экран, закрывает окно по тапу;
+ *  2. карточка — перехватывает клик, поэтому касание внутри не закрывает;
+ *  3. шапка [header] — **вне** скроллящейся области: при прокрутке
+ *     настроек она остаётся на месте и не слипается с первым разделом;
+ *  4. тело [content] — с внутренними полями 12/10.
+ *
+ * Закрытие: тап по фону вне окна, системная «назад» и крестик в шапке.
  */
 @Composable
 private fun ArenaDialogFrame(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    header: @Composable () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Dialog(
         onDismissRequest = onDismiss,
-        // Окно диалога отдаётся нам целиком: без системных полей ширины
-        // и с собственной плоской карточкой ровно по центру экрана.
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnClickOutside = true,
+            dismissOnBackPress = true
+        )
     ) {
+        // Внешний слой: затемнение и закрытие по тапу. indication = null —
+        // без волны Material: фон не кнопка.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 18.dp, vertical = 32.dp),
-            contentAlignment = Alignment.Center
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { onDismiss() }
         ) {
-            Column(
-                // Порядок важен: клип + заливка + рамка, затем внутренние поля.
-                modifier = modifier
-                    .fillMaxWidth()
-                    .clip(ArenaDesign.Shape)
-                    .background(ArenaDesign.Surface)
-                    .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                content = content
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(ArenaDesign.Background.copy(alpha = 0.55f))
             )
+            // Поля — на контейнере, а не на карточке: так она растягивается
+            // по ширине уже ужатой области и держит отступы 18.dp.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 18.dp, vertical = 32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() }
+                        ) { /* внутри окна — не закрываем */ }
+                        .clip(ArenaDesign.Shape)
+                        .background(ArenaDesign.Surface)
+                        .border(
+                            BorderStroke(1.dp, ArenaDesign.Border),
+                            ArenaDesign.Shape
+                        )
+                ) {
+                    header()
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        content = content
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * Шапка окна: слева заголовок, справа квадратная кнопка `[ × ]` 28.dp.
- * Заменяет нижнюю полосу «Закрыть» — окно закрывается из любого места.
+ * Рельефная шапка окна: заголовок, необязательная строка версии и кнопка
+ * `[ × ]`. Живёт **над** скроллящейся областью, поэтому при прокрутке
+ * настроек не уезжает и не слипается с первым разделом.
+ *
+ * Техно-рельеф — три штриха, без «выпуклых кнопок»:
+ *  - вертикальный градиент поверхности: осветлённый верх → базовый [Surface];
+ *  - световой блик 1.dp по верхней кромке (`White` 8 %);
+ *  - нижняя фаска: волосяная [ArenaDesign.Divider] + 1.dp тени под ней.
  */
 @Composable
 private fun ArenaDialogHeader(
     title: String,
     onClose: () -> Unit,
+    subtitle: String? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(28.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = title,
-            color = ArenaDesign.TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        if (trailing != null) {
-            trailing()
-            Spacer(Modifier.width(6.dp))
-        }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // Тело шапки с градиентом поверхности.
         Box(
             modifier = Modifier
-                .size(28.dp)
-                .clip(ArenaDesign.Shape)
-                .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
-                .clickable(onClick = onClose),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            // Верх шапки на 5 % светлее поверхности темы.
+                            lerp(ArenaDesign.Surface, Color.White, 0.05f),
+                            ArenaDesign.Surface
+                        )
+                    )
+                )
         ) {
-            Text(
-                text = "×",
-                color = ArenaDesign.TextMuted,
-                fontSize = 15.sp,
-                fontFamily = ArenaDesign.Mono
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            color = ArenaDesign.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (subtitle != null) {
+                            Text(
+                                text = subtitle,
+                                color = ArenaDesign.TextMuted,
+                                fontSize = 9.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (trailing != null) {
+                        trailing()
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(ArenaDesign.Shape)
+                            .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() }
+                            ) { onClose() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "×",
+                            color = ArenaDesign.TextMuted,
+                            fontSize = 15.sp,
+                            fontFamily = ArenaDesign.Mono
+                        )
+                    }
+                }
+            }
+            // Световой блик по верхней кромке шапки.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .align(Alignment.TopStart)
             )
         }
+        // Нижняя фаска: волосяная линия и 1.dp мягкой тени под ней.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(ArenaDesign.Divider)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(ArenaDesign.Background.copy(alpha = 0.35f))
+        )
     }
 }
 
@@ -187,32 +288,26 @@ internal fun SettingsDialog(
     onCheckNow: () -> Unit
 ) {
     if (!visible) return
-    ArenaDialogFrame(onDismiss = onDismiss) {
-        ArenaDialogHeader(
-            title = "Настройки",
-            onClose = onDismiss,
-            trailing = {
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 9.sp,
-                    fontFamily = ArenaDesign.Mono
-                )
-            }
-        )
-        Spacer(Modifier.height(6.dp))
+    ArenaDialogFrame(
+        onDismiss = onDismiss,
+        header = {
+            // Шапка вне скролла: заголовок, строка версии и `[ × ]`.
+            ArenaDialogHeader(
+                title = "Настройки",
+                onClose = onDismiss,
+                subtitle = "Версия ${BuildConfig.VERSION_NAME} · сборка #${BuildConfig.VERSION_CODE}"
+            )
+        }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 520.dp)
-                .verticalScroll(rememberScrollState())
+                // 460.dp тела + ~46.dp шапки — вписывается в окно
+                // с полями 32.dp даже на невысоких экранах.
+                .heightIn(max = 460.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-                Text(
-                    text = "Версия ${BuildConfig.VERSION_NAME} · сборка #${BuildConfig.VERSION_CODE}",
-                    color = ArenaDesign.TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = ArenaDesign.Mono
-                )
 
                 // --- 1. Обновления -----------------------------------------
                 SettingsSection(title = "ОБНОВЛЕНИЯ") {
@@ -305,7 +400,7 @@ private fun SettingsSection(
     title: String,
     content: @Composable () -> Unit
 ) {
-    Column(modifier = Modifier.padding(top = 9.dp)) {
+    Column(modifier = Modifier.padding(top = 6.dp)) {
         Text(
             text = title,
             color = ArenaDesign.Accent,
@@ -321,39 +416,25 @@ private fun SettingsSection(
                 .height(1.dp)
                 .background(ArenaDesign.Divider)
         )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(6.dp))
         content()
     }
 }
 
 /**
- * Максимум видимых строк лотка. Всё, что выше, уходит во внутреннюю прокрутку.
- *
- * Зачем: в лотке жилого фона 26 строк по 38.dp — это ≈ 990.dp. Ни один
- * телефон столько не покажет, и без ограничения лоток вылез бы за пределы
- * окна настроек. Шесть строк × 38.dp ≈ 228.dp — компактный блок: он не
- * съедает весь диалог (высота окна настроек ограничена 520.dp) и оставляет
- * видимыми заголовок лотка и переключатель анимации над ним.
- */
-private const val TRAY_VISIBLE_ROWS = 6
-
-/**
- * Универсальный утопленный лоток со скользящей плашкой — единый механизм
+ * Универсальный утопленный лоток со скользящей линзой — единый механизм
  * выбора для трёх настроек: темы, стиля скроллера и живого фона.
  *
- * Геометрия лотка: фон [ArenaDesign.Background], внутренняя рамка 1.dp
- * [ArenaDesign.Border], угол [ArenaDesign.Shape], внутренний отступ 4.dp.
- * Поверх строк лежит **плавающая** плашка-подложка (а не подсветка внутри
- * строки): при смене выбора она не мигает и не телепортируется, а плавно
- * скользит к новой позиции через [animateDpAsState] + пружину.
+ * Устройство (v2.1):
+ *  - фон [ArenaDesign.Background], внутренняя рамка 1.dp [ArenaDesign.Border],
+ *    угол [ArenaDesign.Shape], симметричный внутренний отступ 5.dp;
+ *  - под выбранной строкой едет **полупрозрачная стеклянная линза**: тело
+ *    на 8 % акцента, вертикальный блик белого сверху к тени снизу, тонкий
+ *    акцентный контур и световая кромка 0.5.dp;
+ *  - внутренней прокрутки нет: в v2.1 тем четыре и фонов четыре, всё
+ *    помещается целиком, без обрезки строк на полслова.
  *
- * Если строк больше [TRAY_VISIBLE_ROWS], лоток получает фиксированную высоту
- * и **прокручивается внутри себя**. Прокрутка висит на том же Column, что и
- * плашка, поэтому плашка едет вместе со списком и всегда подсвечивает ровно
- * одну строку. При открытии диалога список сам подъезжает к активной строке,
- * чтобы выбранный фон не пришлось искать руками.
- *
- * @param rows строки лотка: сколько их — определяет высоту содержимого.
+ * @param rowCount число строк: определяет высоту содержимого.
  * @param rowHeight высота одной строки, разная для разных селекторов.
  * @param selectedIndex индекс активной строки (0, если не найдено).
  * @param rowContent отрисовка строки; получает индекс и флаг активности.
@@ -367,74 +448,54 @@ private fun SlidingSelectorTray(
     rowContent: @Composable (index: Int, active: Boolean) -> Unit
 ) {
     val safeIndex = selectedIndex.coerceIn(0, (rowCount - 1).coerceAtLeast(0))
-    // Пружина с демпфированием 0.78 и жёсткостью 420: плашка долетает
+    // Пружина с демпфированием 0.78 и жёсткостью 420: линза долетает
     // быстро, но без телепорта и без дрожи на финише.
     val offsetY by animateDpAsState(
         targetValue = rowHeight * safeIndex,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
         label = "slidingSelectorIndicator"
     )
-    // Прокрутка нужна только длинным лоткам: три-четыре строки помещаются
-    // целиком, и лишний скролл там был бы вреден.
-    val scrollable = rowCount > TRAY_VISIBLE_ROWS
-    val scrollState = rememberScrollState()
-    val density = LocalDensity.current
-    val rowPx = with(density) { rowHeight.roundToPx() }
-    val viewportPx = with(density) { (rowHeight * TRAY_VISIBLE_ROWS).roundToPx() }
-    // Эффект вызывается всегда — условный вызов нарушил бы правила композиции.
-    // Внутри: если лоток короткий, прокрутки нет и делать нечего.
-    LaunchedEffect(safeIndex, rowCount, rowPx, scrollable) {
-        if (!scrollable) return@LaunchedEffect
-        // Активная строка должна быть видна при открытии диалога: если она
-        // за пределами окна, подкручиваем так, чтобы она стояла по центру.
-        val target = rowPx * safeIndex
-        val visible = target in scrollState.value..(scrollState.value + viewportPx)
-        if (!visible) {
-            scrollState.animateScrollTo(
-                (target - (viewportPx - rowPx) / 2)
-                    .coerceIn(0, scrollState.maxValue)
-            )
-        }
-    }
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(ArenaDesign.Shape)
             .background(ArenaDesign.Background)
             .border(BorderStroke(1.dp, ArenaDesign.Border), ArenaDesign.Shape)
-            .padding(4.dp)
+            .padding(5.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(
-                    if (scrollable) {
-                        Modifier.heightIn(max = rowHeight * TRAY_VISIBLE_ROWS)
-                    } else {
-                        Modifier
-                    }
-                )
-                .then(
-                    if (scrollable) {
-                        Modifier.verticalScroll(scrollState)
-                    } else {
-                        Modifier
-                    }
-                )
-        ) {
-            // Плавающая подложка: акцентная рамка + мягкая подсветка.
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // --- Линза: полупрозрачное стекло, а не плоская заливка ---
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(rowHeight)
                     .offset(y = offsetY)
                     .clip(ArenaDesign.Shape)
-                    .background(ArenaDesign.Accent.copy(alpha = 0.12f))
+                    // Тело линзы: акцент на 8 %.
+                    .background(ArenaDesign.Accent.copy(alpha = 0.08f))
+                    // Блик сверху к тени снизу — объём без «стеклянной кнопки».
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.07f),
+                                Color.Black.copy(alpha = 0.14f)
+                            )
+                        )
+                    )
                     .border(
-                        BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.7f)),
+                        BorderStroke(1.dp, ArenaDesign.Accent.copy(alpha = 0.55f)),
                         ArenaDesign.Shape
                     )
-            )
+            ) {
+                // Внутренняя верхняя световая кромка 0.5.dp.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.5f.dp)
+                        .background(Color.White.copy(alpha = 0.16f))
+                        .align(Alignment.TopCenter)
+                )
+            }
             Column(modifier = Modifier.fillMaxWidth()) {
                 for (index in 0 until rowCount) {
                     Box(
@@ -484,15 +545,8 @@ private fun SelectorRowContent(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        if (active) {
-            Box(
-                modifier = Modifier
-                    .size(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(ArenaDesign.Accent)
-            )
-            Spacer(Modifier.width(6.dp))
-        }
+        // Точка-индикатор справа убрана в v2.1: активность строки и так
+        // показывает стеклянная линза, а лишняя точка спорила с текстом.
     }
 }
 
@@ -600,8 +654,9 @@ private fun ScrubberStyleTray(
 }
 
 /**
- * Лоток выбора живого фона: 7 строк по 38.dp, слева живая миниатюра
- * [BackgroundPreviewThumb] 36×24.dp, рядом название строго по центру.
+ * Лоток выбора живого фона: строки по 38.dp по числу финальных фонов
+ * (в v2.1 их четыре), слева живая миниатюра [BackgroundPreviewThumb]
+ * 36×24.dp, рядом название строго по центру.
  * Выбор применяется мгновенно: фон за полупрозрачными стенками окна
  * перестраивается в реальном времени, диалог остаётся открытым.
  */
@@ -780,12 +835,16 @@ internal fun OtaUpdateDialog(
     onDisable: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    ArenaDialogFrame(onDismiss = onDismiss) {
-        ArenaDialogHeader(
-            title = "Доступно обновление (сборка #${info.buildCode})",
-            onClose = onDismiss
-        )
-        Spacer(Modifier.height(6.dp))
+    ArenaDialogFrame(
+        onDismiss = onDismiss,
+        header = {
+            ArenaDialogHeader(
+                title = "Доступно обновление",
+                subtitle = "Сборка #${info.buildCode}",
+                onClose = onDismiss
+            )
+        }
+    ) {
         val notes = info.releaseNotes
             .lineSequence()
             .filterNot { it.startsWith("BUILD_CODE:") }
@@ -857,18 +916,26 @@ internal fun GroupPickerDialog(
     var newGroupName by remember { mutableStateOf("") }
     var newGroupParent by remember { mutableStateOf<String?>(null) }
 
-    ArenaDialogFrame(onDismiss = onDismiss) {
-        ArenaDialogHeader(
-            title = "Категория: ${current.subGroupName}",
-            onClose = onDismiss
-        )
-        Spacer(Modifier.height(4.dp))
+    ArenaDialogFrame(
+        onDismiss = onDismiss,
+        header = {
+            ArenaDialogHeader(
+                title = "Выбор категории",
+                subtitle = current.subGroupName,
+                onClose = onDismiss
+            )
+        }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 400.dp)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            // Список веток живёт в своей колонке: spacedBy(6.dp) скролл-колонки
+            // задаёт воздух между БЛОКАМИ, а не между строками списка.
+            Column(modifier = Modifier.fillMaxWidth()) {
                 // Пользовательские ветки «Группа -> Подгруппа».
                 tree.groups.forEach { node ->
                     val isCurrentGroup = node.name.equals(current.customGroup.orEmpty(), true)
@@ -908,6 +975,7 @@ internal fun GroupPickerDialog(
                     }
                 }
 
+                // Отбивка между ветками пользователя и встроенными группами.
                 if (tree.groups.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                 }
@@ -929,8 +997,8 @@ internal fun GroupPickerDialog(
                             .padding(horizontal = 8.dp, vertical = 8.dp)
                     )
                 }
+            }
 
-                Spacer(Modifier.height(6.dp))
 
                 if (newGroupMode) {
                     Row(
@@ -1060,14 +1128,18 @@ internal fun GroupManagerDialog(
     var confirmDeleteAll by remember { mutableStateOf(false) }
     var confirmResetAll by remember { mutableStateOf(false) }
 
-    ArenaDialogFrame(onDismiss = onDismiss) {
-        ArenaDialogHeader(title = "Группы каталога", onClose = onDismiss)
-        Spacer(Modifier.height(4.dp))
+    ArenaDialogFrame(
+        onDismiss = onDismiss,
+        header = {
+            ArenaDialogHeader(title = "Группы каталога", onClose = onDismiss)
+        }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 430.dp)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
                 // ---------- Создание ----------
                 Text(
@@ -1076,7 +1148,6 @@ internal fun GroupManagerDialog(
                     fontSize = 9.sp,
                     fontFamily = ArenaDesign.Mono
                 )
-                Spacer(Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1109,14 +1180,12 @@ internal fun GroupManagerDialog(
                         }
                     )
                 }
-                Spacer(Modifier.height(4.dp))
                 Text(
                     text = "Родитель: ${parent ?: "Верхний уровень"}",
                     color = ArenaDesign.TextMuted,
                     fontSize = 10.sp,
                     fontFamily = ArenaDesign.Mono
                 )
-                Spacer(Modifier.height(3.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     item {
                         QuietChip(
@@ -1133,7 +1202,6 @@ internal fun GroupManagerDialog(
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
                 QuietChip(
                     text = "Создать",
                     active = true,
@@ -1155,7 +1223,6 @@ internal fun GroupManagerDialog(
                     fontSize = 9.sp,
                     fontFamily = ArenaDesign.Mono
                 )
-                Spacer(Modifier.height(3.dp))
                 if (tree.groups.isEmpty()) {
                     Text(
                         text = "Пока пусто",
@@ -1165,59 +1232,63 @@ internal fun GroupManagerDialog(
                         modifier = Modifier.padding(vertical = 4.dp)
                     )
                 }
-                tree.groups.forEach { node ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(30.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = node.name,
-                            color = ArenaDesign.TextPrimary,
-                            fontSize = 12.sp,
-                            fontFamily = ArenaDesign.Mono,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "×",
-                            color = ArenaDesign.Danger,
-                            fontSize = 15.sp,
-                            fontFamily = ArenaDesign.Mono,
-                            modifier = Modifier
-                                .clickable { onDelete(node.name, null) }
-                                .padding(horizontal = 8.dp)
-                        )
-                    }
-                    node.children.forEach { child ->
+                // Строки дерева — в своей колонке: spacedBy(6.dp) скролл-колонки
+                // даёт воздух между блоками, а не между строками дерева.
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    tree.groups.forEach { node ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(28.dp),
+                                .height(30.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "└ $child",
-                                color = ArenaDesign.TextMuted,
-                                fontSize = 11.sp,
+                                text = node.name,
+                                color = ArenaDesign.TextPrimary,
+                                fontSize = 12.sp,
                                 fontFamily = ArenaDesign.Mono,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = 14.dp)
+                                modifier = Modifier.weight(1f)
                             )
                             Text(
                                 text = "×",
                                 color = ArenaDesign.Danger,
-                                fontSize = 14.sp,
+                                fontSize = 15.sp,
                                 fontFamily = ArenaDesign.Mono,
                                 modifier = Modifier
-                                    .clickable { onDelete(node.name, child) }
+                                    .clickable { onDelete(node.name, null) }
                                     .padding(horizontal = 8.dp)
                             )
+                        }
+                        node.children.forEach { child ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(28.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "└ $child",
+                                    color = ArenaDesign.TextMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = ArenaDesign.Mono,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 14.dp)
+                                )
+                                Text(
+                                    text = "×",
+                                    color = ArenaDesign.Danger,
+                                    fontSize = 14.sp,
+                                    fontFamily = ArenaDesign.Mono,
+                                    modifier = Modifier
+                                        .clickable { onDelete(node.name, child) }
+                                        .padding(horizontal = 8.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1229,99 +1300,100 @@ internal fun GroupManagerDialog(
                     fontSize = 9.sp,
                     fontFamily = ArenaDesign.Mono
                 )
-                Spacer(Modifier.height(3.dp))
-                AutoCategorizer.ALL_GROUPS.forEach { group ->
-                    val hidden = tree.hiddenBuiltInGroups.any { it.equals(group, true) }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(28.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = group,
-                            color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.TextPrimary,
-                            fontSize = 11.sp,
-                            fontFamily = ArenaDesign.Mono,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (hidden) "скрыта" else "×",
-                            color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.Danger,
-                            fontSize = if (hidden) 9.sp else 14.sp,
-                            fontFamily = ArenaDesign.Mono,
-                            modifier = if (hidden) {
-                                Modifier.padding(horizontal = 8.dp)
-                            } else {
-                                Modifier
-                                    .clickable { onDelete(group, null) }
-                                    .padding(horizontal = 8.dp)
-                            }
-                        )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AutoCategorizer.ALL_GROUPS.forEach { group ->
+                        val hidden = tree.hiddenBuiltInGroups.any { it.equals(group, true) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = group,
+                                color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.TextPrimary,
+                                fontSize = 11.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (hidden) "скрыта" else "×",
+                                color = if (hidden) ArenaDesign.TextMuted else ArenaDesign.Danger,
+                                fontSize = if (hidden) 9.sp else 14.sp,
+                                fontFamily = ArenaDesign.Mono,
+                                modifier = if (hidden) {
+                                    Modifier.padding(horizontal = 8.dp)
+                                } else {
+                                    Modifier
+                                        .clickable { onDelete(group, null) }
+                                        .padding(horizontal = 8.dp)
+                                }
+                            )
+                        }
                     }
-                }
 
-                Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                // ---------- Массовые действия с подтверждением ----------
-                if (confirmDeleteAll) {
-                    Text(
-                        text = "Удалить все пользовательские группы? Товары вернутся в автоматические группы.",
-                        color = ArenaDesign.Danger,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        QuietChip(
-                            text = "Да, удалить",
-                            active = true,
-                            onClick = {
-                                onDeleteAll()
-                                confirmDeleteAll = false
-                            }
+                    // ---------- Массовые действия с подтверждением ----------
+                    if (confirmDeleteAll) {
+                        Text(
+                            text = "Удалить все пользовательские группы? Товары вернутся в автоматические группы.",
+                            color = ArenaDesign.Danger,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(bottom = 4.dp)
                         )
-                        QuietChip(
-                            text = "Отмена",
-                            active = false,
-                            onClick = { confirmDeleteAll = false }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            QuietChip(
+                                text = "Да, удалить",
+                                active = true,
+                                onClick = {
+                                    onDeleteAll()
+                                    confirmDeleteAll = false
+                                }
+                            )
+                            QuietChip(
+                                text = "Отмена",
+                                active = false,
+                                onClick = { confirmDeleteAll = false }
+                            )
+                        }
+                    } else if (confirmResetAll) {
+                        Text(
+                            text = "Сбросить ВСЁ: группы, архив, избранное, ручные категории?",
+                            color = ArenaDesign.Gold,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(bottom = 4.dp)
                         )
-                    }
-                } else if (confirmResetAll) {
-                    Text(
-                        text = "Сбросить ВСЁ: группы, архив, избранное, ручные категории?",
-                        color = ArenaDesign.Gold,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        QuietChip(
-                            text = "Да, сбросить",
-                            active = true,
-                            onClick = {
-                                onResetAll()
-                                confirmResetAll = false
-                            }
-                        )
-                        QuietChip(
-                            text = "Отмена",
-                            active = false,
-                            onClick = { confirmResetAll = false }
-                        )
-                    }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        QuietChip(
-                            text = "Удалить все группы",
-                            active = false,
-                            onClick = { confirmDeleteAll = true }
-                        )
-                        QuietChip(
-                            text = "Сбросить все настройки",
-                            active = false,
-                            onClick = { confirmResetAll = true }
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            QuietChip(
+                                text = "Да, сбросить",
+                                active = true,
+                                onClick = {
+                                    onResetAll()
+                                    confirmResetAll = false
+                                }
+                            )
+                            QuietChip(
+                                text = "Отмена",
+                                active = false,
+                                onClick = { confirmResetAll = false }
+                            )
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            QuietChip(
+                                text = "Удалить все группы",
+                                active = false,
+                                onClick = { confirmDeleteAll = true }
+                            )
+                            QuietChip(
+                                text = "Сбросить все настройки",
+                                active = false,
+                                onClick = { confirmResetAll = true }
+                            )
+                        }
                     }
                 }
         }

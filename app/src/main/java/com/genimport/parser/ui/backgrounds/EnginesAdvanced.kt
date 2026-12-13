@@ -16,167 +16,158 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import com.genimport.parser.core.settings.BackgroundStyle
 import com.genimport.parser.ui.theme.ArenaDesign
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
- * «Квантовая решётка» — единственный оставшийся движок этого файла — и
+ * Два финальных фона v2.1 — «Модульное поле» и «Сеть» — и общий диспетчер
  * мини-превью для лотка настроек.
  *
- * Матрица 21 × 31 узла накрывает экран от края до края: шаг сетки считается
- * от размера дисплея, поэтому фон не «висит островом» по центру ни на одном
- * соотношении сторон. Кадр без аллокаций: координаты лежат в предвыделенных
- * FloatArray, связи и узлы рисуются батчами через reset().
+ * Оба движка перенесены из лаборатории без изменения геометрии и физики:
+ * кадр без аллокаций, координаты лежат в предвыделенных `FloatArray`,
+ * пути переиспользуются через `reset()`. Приватные хелперы пака
+ * (`packSin`, `packClamp`, `PACK_TAU`) тоже переехали сюда: иначе на них
+ * ссылались бы удалённые файлы лаборатории.
  */
 
 /* ==========================================================================
-   QUANTUM_GRID — «Квантовая решётка»: изометрическая матрица на весь экран
+   Общие хелперы двух финальных движков
    --------------------------------------------------------------------------
-   Матрица 21 × 31 узла в изометрической проекции под углом ~49°: плоский
-   ромб, который накрывает дисплей целиком, включая все четыре угла. Шаг
-   сетки считается от размера экрана, поэтому на любом соотношении сторон
-   в кадре нет пустых зон и «острова» по центру.
-   Волны высоты: две интерференционные полосы бегут по узлам, гребни дают
-   вторичные вспышки. Палец продавливает гравитационную воронку 1/(1+r²) —
-   узлы стягиваются к точке касания и проваливаются вниз.
-   Кадр без аллокаций: координаты лежат в предвыделенных FloatArray, путь
-   связей переиспользуется через reset().
+   Раньше жили в `EnginesLabPack2.kt` как приватные помощники восьми движков.
+   После чистки коллекции до четырёх фонов нужны только двум, поэтому
+   объявлены здесь рядом с ними.
    ========================================================================== */
 
-internal class QuantumGridEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+private const val PACK_PI = 3.1415927f
+private const val PACK_TAU = 6.2831855f
 
+private fun packSin(value: Float): Float = sin(value.toDouble()).toFloat()
+private fun packCos(value: Float): Float = cos(value.toDouble()).toFloat()
+private fun packExp(value: Float): Float = exp(value.toDouble()).toFloat()
+private fun packClamp(value: Float, low: Float, high: Float): Float = max(low, min(high, value))
+private fun packAlpha(value: Float): Float = packClamp(value, 0f, 1f)
+
+/** Подложка кадра: поверхность темы и лёгкая заливка акцентного контейнера. */
+private fun DrawScope.drawPackBase() {
+    drawRect(ArenaDesign.Surface)
+    drawRect(ArenaDesign.palette.accentContainer.atAlpha(0.16f))
+}
+
+/** Альфа неонового слоя от силы свечения темы. */
+private fun glowAlpha(glow: Float, base: Float): Float = packAlpha(base * glow.coerceAtLeast(0f))
+
+/* ==========================================================================
+   DISTRIBUTED_NETWORK — «Сеть»: топология с бегущими импульсами по рёбрам
+   --------------------------------------------------------------------------
+   Узлы 8 × 12 узла накрывают экран; рёбра соединяют соседей по решётке с
+   небольшим случайным смещением начальной фазы. По рёбрам бегут импульсы,
+   узлы дышат зарядом от наклона телефона, касание поджигает ближайшие связи.
+   ========================================================================== */
+
+internal class DistributedNetworkEngine(private val motion: BackgroundMotion) : BackgroundEngine {
     private companion object {
-        /**
-         * Размер матрицы: 21 × 31 узел. Решётка не «вписывается» в экран,
-         * а накрывает его с запасом — видимая часть это плотная сетка от
-         * края до края, а не остров по центру.
-         */
-        const val GRID_X = 21
-        const val GRID_Y = 31
-
-        /** Число шагов от центра до самой дальней вершины ромба. */
-        const val HALF_DIAG = (GRID_X - 1) / 2 + (GRID_Y - 1) / 2
-
-        /** Отношение вертикального шага к горизонтальному: плоский ромб. */
-        const val FLATTEN = 0.85f
-
-        /** Запас покрытия: ромб выступает за границы экрана на 6%. */
-        const val COVER = 1.06f
-
-        /** Базовая амплитуда волны высоты, в «демо-пространстве». */
-        const val WAVE_AMP = 26f
-
-        /** Глубина воронки под пальцем. */
-        const val WELL_DEPTH = 110f
+        const val COLS = 8
+        const val ROWS = 12
+        const val NODE_COUNT = COLS * ROWS
+        const val MAX_EDGES = 230
     }
 
     private var width = 0f
     private var height = 0f
     private var k = 1f
+    private var phase = 0f
+    private var tiltX = 0f
+    private var tiltY = 0f
+    private var touchX = 0f
+    private var touchY = 0f
+    private var touchPower = 0f
 
-    /** Угол обзора: медленно дышит и сдвигается наклоном. */
-    private var viewAngle = 0.86f
+    private val nodeX = FloatArray(NODE_COUNT)
+    private val nodeY = FloatArray(NODE_COUNT)
+    private val nodeCharge = FloatArray(NODE_COUNT)
+    private val edgeA = IntArray(MAX_EDGES)
+    private val edgeB = IntArray(MAX_EDGES)
+    private val edgePhase = FloatArray(MAX_EDGES)
+    private var edgeCount = 0
+    private val rearEdges = Path()
+    private val edges = Path()
+    private val packets = Path()
+    private val nodeHalos = Path()
+    private val nodeCores = Path()
+    private val touchPath = Path()
+    private var fineStroke = Stroke(width = 0.65f)
+    private var mainStroke = Stroke(width = 0.9f)
+    private var glowStroke = Stroke(width = 2.8f)
 
-    /** Экранные координаты и глубина каждого узла — заполняются в update(). */
-    private val nodeX = FloatArray(GRID_X * GRID_Y)
-    private val nodeY = FloatArray(GRID_X * GRID_Y)
-    private val nodeZ = FloatArray(GRID_X * GRID_Y)
-    private val nodeDip = FloatArray(GRID_X * GRID_Y)
+    init {
+        var row = 0
+        while (row < ROWS) {
+            var col = 0
+            while (col < COLS) {
+                val index = row * COLS + col
+                if (col < COLS - 1) addEdge(index, index + 1)
+                if (row < ROWS - 1) addEdge(index, index + COLS)
+                if (row < ROWS - 1 && col < COLS - 1 && (row + col) % 2 == 0) addEdge(index, index + COLS + 1)
+                col += 1
+            }
+            row += 1
+        }
+    }
 
-    /** Путь связей переиспользуется между кадрами: ноль аллокаций в draw(). */
-    private val links = Path()
-
-    /**
-     * Узлы рисуются двумя заливками-путями вместо сотен drawCircle:
-     * основной круг и вторичная вспышка на гребне. Меньше вызовов в кадре —
-     * больше запаса по GPU на слабых устройствах.
-     */
-    private val nodeDots = Path()
-    private val crestDots = Path()
+    private fun addEdge(a: Int, b: Int) {
+        if (edgeCount >= MAX_EDGES) return
+        edgeA[edgeCount] = a
+        edgeB[edgeCount] = b
+        edgePhase[edgeCount] = ((a * 13 + b * 7) % 37) / 37f
+        edgeCount += 1
+    }
 
     override fun resize(width: Float, height: Float) {
         if (width <= 0f || height <= 0f) return
         this.width = width
         this.height = height
-        k = width / DEMO_BASE_WIDTH
-    }
-
-    /** Волна высоты решётки: две интерференционные полосы + время. */
-    private fun wave(x: Int, y: Int, t: Float): Float {
-        val fx = x - GRID_X / 2f
-        val fy = y - GRID_Y / 2f
-        val radial = fhypot(fx, fy)
-        return fsin(radial * 0.62f - t * 1.6f) * 0.62f +
-            fsin(fx * 0.40f + fy * 0.26f + t * 0.9f) * 0.38f
+        val nextK = width / DEMO_BASE_WIDTH
+        if (nextK != k) {
+            k = nextK
+            fineStroke = Stroke(width = 0.65f * k)
+            mainStroke = Stroke(width = 0.9f * k)
+            glowStroke = Stroke(width = 2.8f * k)
+        }
     }
 
     override fun update(motion: BackgroundMotion) {
-        if (width <= 0f || height <= 0f) return
-        val t = motion.time
-        // Угол обзора: базовая изометрия ~49°, качается наклоном на ±0.16 рад.
-        val targetAngle = 0.86f + motion.tiltY * 0.16f + fsin(t * 0.09f) * 0.04f
-        viewAngle += (targetAngle - viewAngle) * (0.08f * motion.frameFactor).coerceIn(0f, 1f)
-
-        val cosA = fcos(viewAngle)
-        val sinA = fsin(viewAngle)
-        // Шаг сетки считаем от размера экрана так, чтобы ромб решётки накрыл
-        // дисплей целиком с запасом COVER: в кадре нет ни одного пикселя вне
-        // матрицы, включая все четыре угла.
-        //
-        // Крайние точки ромба в проекции: |X| <= HALF_DIAG * spanX * cosA,
-        // |Y| <= HALF_DIAG * spanY * sinA. Отсюда — требование к каждому шагу.
-        val targetX = width * 0.5f * COVER
-        val targetY = height * 0.5f * COVER
-        val stepA = maxOf(
-            targetX / (HALF_DIAG * cosA),
-            targetY / (HALF_DIAG * FLATTEN * sinA)
-        )
-        val stepB = stepA * FLATTEN
-        val spanX = stepA / cosA
-        val spanY = stepB / sinA
-        val centerX = width / 2f
-        val centerY = height / 2f
-
-        // Гравитационная воронка под пальцем, в координатах экрана.
-        val touchX = motion.touchX
-        val touchY = motion.touchY
-        val hasTouch = motion.hasTouch
-        val wellRadius = 150f * k
-
-        for (gy in 0 until GRID_Y) {
-            for (gx in 0 until GRID_X) {
-                val i = gy * GRID_X + gx
-                val fx = gx - GRID_X / 2f
-                val fy = gy - GRID_Y / 2f
-                // Изометрическая проекция плоскости.
-                var sx = centerX + (fx - fy) * spanX * cosA
-                var sy = centerY + (fx + fy) * spanY * sinA
-
-                val waveValue = wave(gx, gy, t)
-                var z = waveValue * WAVE_AMP * k
-                var dip = 0f
-
-                if (hasTouch) {
-                    val dx = sx - touchX
-                    val dy = sy - touchY
-                    val d = fhypot(dx, dy)
-                    if (d < wellRadius) {
-                        // Воронка: 1/(1 + r²) — резкое дно и плавные края.
-                        val normalized = d / wellRadius
-                        val well = 1f / (1f + normalized * normalized * 6f)
-                        dip = well
-                        z -= well * WELL_DEPTH * k
-                        // Узлы чуть втягиваются к центру воронки.
-                        sx += (touchX - sx) * well * 0.10f
-                        sy += (touchY - sy) * well * 0.10f
-                    }
-                }
-
-                nodeX[i] = sx
-                nodeY[i] = sy - z
-                nodeZ[i] = z
-                nodeDip[i] = dip
+        val frame = motion.frameFactor
+        phase = (phase + 0.012f * frame) % 1f
+        tiltX = motion.tiltX
+        tiltY = motion.tiltY
+        touchX = motion.touchX
+        touchY = motion.touchY
+        val target = if (motion.hasTouch) 1f else motion.impulse.coerceIn(0f, 1f)
+        touchPower = max(target, touchPower * (1f - 0.085f * frame).coerceIn(0f, 1f))
+        val radius = width * 0.22f
+        val radius2 = radius * radius
+        var row = 0
+        while (row < ROWS) {
+            var col = 0
+            while (col < COLS) {
+                val index = row * COLS + col
+                val u = col / (COLS - 1f)
+                val v = row / (ROWS - 1f)
+                val nx = packClamp(u + packSin(row * 1.37f + col * 0.76f) * 0.012f, 0.005f, 0.995f)
+                val ny = packClamp(v + packSin(col * 1.19f + row * 0.61f) * 0.009f, 0.005f, 0.995f)
+                val x = nx * width + tiltX * (8f + v * 16f) * k + packSin(phase * PACK_TAU + index * 0.31f) * 1.6f * k
+                val y = ny * height + tiltY * (11f + u * 13f) * k + packCos(phase * PACK_TAU * 0.72f + index * 0.27f) * 1.8f * k
+                val dx = x - touchX
+                val dy = y - touchY
+                nodeX[index] = x
+                nodeY[index] = y
+                nodeCharge[index] = packExp(-(dx * dx + dy * dy) / radius2) * touchPower
+                col += 1
             }
+            row += 1
         }
     }
 
@@ -184,117 +175,334 @@ internal class QuantumGridEngine(private val motion: BackgroundMotion) : Backgro
         if (width <= 0f || height <= 0f) return
         val accent = ArenaDesign.Accent
         val secondary = ArenaDesign.AccentSecondary
+        val soft = ArenaDesign.palette.accentContainer
+        val glow = ArenaDesign.Glow.coerceIn(0f, 1f)
+        scope.drawPackBase()
 
-        // Запас за краем экрана: линии уходят за границу, чтобы обрезка
-        // не была видна как рамка.
-        val margin = 26f * k
-        val minX = -margin
-        val maxX = width + margin
-        val minY = -margin
-        val maxY = height + margin
-        fun inside(i: Int): Boolean =
-            nodeX[i] in minX..maxX && nodeY[i] in minY..maxY
-
-        // Соединительные линии матрицы. Путь переиспользуется: reset() вместо
-        // Path() каждый кадр. Сегменты, целиком ушедшие за экран, не пишем.
-        links.reset()
-        for (gy in 0 until GRID_Y) {
-            for (gx in 0 until GRID_X) {
-                val i = gy * GRID_X + gx
-                val visible = inside(i)
-                if (gx < GRID_X - 1) {
-                    val j = i + 1
-                    if (visible || inside(j)) {
-                        links.moveTo(nodeX[i], nodeY[i])
-                        links.lineTo(nodeX[j], nodeY[j])
-                    }
-                }
-                if (gy < GRID_Y - 1) {
-                    val j = i + GRID_X
-                    if (visible || inside(j)) {
-                        links.moveTo(nodeX[i], nodeY[i])
-                        links.lineTo(nodeX[j], nodeY[j])
-                    }
-                }
-            }
+        rearEdges.reset()
+        edges.reset()
+        var edge = 0
+        while (edge < edgeCount) {
+            val a = edgeA[edge]
+            val b = edgeB[edge]
+            val x0 = nodeX[a]
+            val y0 = nodeY[a]
+            val x1 = nodeX[b]
+            val y1 = nodeY[b]
+            val mx = (x0 + x1) * 0.5f
+            val my = (y0 + y1) * 0.5f
+            val bend = (if ((a + b) % 2 == 0) 2.2f else -2.2f) * k
+            rearEdges.moveTo(x0 - tiltX * 4f * k, y0 + 7f * k + tiltY * 3f * k)
+            rearEdges.lineTo(mx - tiltX * 4f * k + bend, my + 7f * k + tiltY * 3f * k)
+            rearEdges.lineTo(x1 - tiltX * 4f * k, y1 + 7f * k + tiltY * 3f * k)
+            edges.moveTo(x0, y0)
+            edges.lineTo(mx + bend, my)
+            edges.lineTo(x1, y1)
+            edge += 1
         }
-        scope.drawPath(
-            path = links,
-            color = accent.atAlpha(0.20f),
-            style = Stroke(width = 1f * k)
-        )
+        scope.drawPath(rearEdges, soft.atAlpha(0.40f), style = fineStroke)
+        if (glow > 0f) scope.drawPath(edges, accent.atAlpha(glowAlpha(glow, 0.07f)), style = glowStroke)
+        scope.drawPath(edges, secondary.atAlpha(0.19f), style = fineStroke)
 
-        // Узлы: спокойные идут одним батчем, яркие у воронки — отдельными
-        // кругами. Так картинка совпадает с v1.7 один в один, но вместо
-        // 300–1300 drawCircle в кадре остаются два drawPath + десяток
-        // кругов вокруг пальца.
-        nodeDots.reset()
-        crestDots.reset()
-        val minRadius = 0.8f * k
-        // Порог «спокойного» узла: у него dip = 0, значит alpha = 0.42
-        // фиксирована и батч не искажает яркость.
-        val calmDip = 0.02f
-        for (gy in 0 until GRID_Y) {
-            for (gx in 0 until GRID_X) {
-                val i = gy * GRID_X + gx
-                if (!inside(i)) continue
-                val depthFactor = (nodeZ[i] / (WAVE_AMP * k)).coerceIn(-1f, 1f)
-                val radius = (1.8f + depthFactor * 0.6f + nodeDip[i] * 2.4f) * k
-                val nodeRadius = radius.coerceAtLeast(minRadius)
-                val cx = nodeX[i]
-                val cy = nodeY[i]
-                val crest = depthFactor > 0.55f
-
-                if (nodeDip[i] < calmDip) {
-                    // Спокойный узел: alpha = 0.42 у всех — кладём в батч.
-                    nodeDots.addOval(
-                        Rect(cx - nodeRadius, cy - nodeRadius, cx + nodeRadius, cy + nodeRadius)
-                    )
-                    if (crest) {
-                        val crestRadius = nodeRadius * 0.55f
-                        crestDots.addOval(
-                            Rect(cx - crestRadius, cy - crestRadius, cx + crestRadius, cy + crestRadius)
-                        )
-                    }
-                } else {
-                    // Узел у воронки: яркость индивидуальная — рисуем кругом.
-                    val alpha = (0.42f + nodeDip[i] * 0.5f).coerceIn(0f, 0.95f)
-                    scope.drawCircle(
-                        color = accent.atAlpha(alpha),
-                        radius = nodeRadius,
-                        center = Offset(cx, cy)
-                    )
-                    if (crest) {
-                        scope.drawCircle(
-                            color = secondary.atAlpha((depthFactor - 0.55f) * 0.9f),
-                            radius = nodeRadius * 0.55f,
-                            center = Offset(cx, cy)
-                        )
-                    }
-                }
+        packets.reset()
+        edge = 0
+        while (edge < edgeCount) {
+            val a = edgeA[edge]
+            val b = edgeB[edge]
+            val pulse = (phase * 0.42f + edgePhase[edge]) % 1f
+            val charge = max(nodeCharge[a], nodeCharge[b])
+            val rhythmic = 0.5f + 0.5f * packSin((pulse + phase) * PACK_TAU)
+            if (rhythmic > 0.72f || charge > 0.17f) {
+                val x0 = nodeX[a]
+                val y0 = nodeY[a]
+                val x1 = nodeX[b]
+                val y1 = nodeY[b]
+                val u = pulse
+                val bow = packSin(u * PACK_PI) * (if ((a + b) % 2 == 0) 2.2f else -2.2f) * k
+                val px = x0 + (x1 - x0) * u + bow
+                val py = y0 + (y1 - y0) * u - bow * 0.55f
+                val radius = (1.15f + charge * 1.1f) * k
+                packets.addOval(Rect(px - radius, py - radius, px + radius, py + radius))
             }
+            edge += 1
         }
-        // Спокойные узлы: alpha 0.42 — ровно как в v1.7.
-        scope.drawPath(path = nodeDots, color = accent.atAlpha(0.42f))
-        scope.drawPath(path = crestDots, color = secondary.atAlpha(0.30f))
+        scope.drawPath(packets, accent.atAlpha(0.78f))
 
-        // Дно воронки: яркое акцентное ядро с мягким ореолом.
-        if (motion.hasTouch) {
-            scope.drawGlowDot(
-                x = motion.touchX,
-                y = motion.touchY,
-                radius = 90f * k,
-                color = accent,
-                alpha = 0.22f
-            )
-            scope.drawCircle(
-                color = secondary.atAlpha(0.55f),
-                radius = 3.2f * k,
-                center = Offset(motion.touchX, motion.touchY)
-            )
+        nodeHalos.reset()
+        nodeCores.reset()
+        var i = 0
+        while (i < NODE_COUNT) {
+            val halo = (2.8f + nodeCharge[i] * 3.5f) * k
+            val core = (1.1f + nodeCharge[i] * 0.9f) * k
+            nodeHalos.addOval(Rect(nodeX[i] - halo, nodeY[i] - halo, nodeX[i] + halo, nodeY[i] + halo))
+            nodeCores.addOval(Rect(nodeX[i] - core, nodeY[i] - core, nodeX[i] + core, nodeY[i] + core))
+            i += 1
+        }
+        scope.drawPath(nodeHalos, accent.atAlpha(0.095f))
+        scope.drawPath(nodeCores, secondary.atAlpha(0.78f))
+
+        if (touchPower > 0.025f) {
+            touchPath.reset()
+            val radius = width * (0.035f + (1f - touchPower) * 0.10f)
+            touchPath.addOval(Rect(touchX - radius, touchY - radius * 0.62f, touchX + radius, touchY + radius * 0.62f))
+            touchPath.addOval(Rect(touchX - radius * 1.55f, touchY - radius, touchX + radius * 1.55f, touchY + radius))
+            scope.drawPath(touchPath, secondary.atAlpha(0.18f * touchPower), style = fineStroke)
         }
     }
 }
+
+/* ==========================================================================
+   BUILD_FIELD — «Модульное поле»: ортогональные трассы и модульные узлы
+   --------------------------------------------------------------------------
+   Модули 5 × 8 встают по сетке; между ними тянутся ортогональные трассы,
+   по которым бегут заготовки. Наклон сдвигает поле, касание «включает»
+   сборку вокруг пальца — ближайшие модули вспыхивают и обрастают связями.
+   ========================================================================== */
+
+/** 06 — Сборочная среда: ортогональные трассы и модульные узлы, возникающие по всему экрану. */
+internal class BuildFieldEngine(private val motion: BackgroundMotion) : BackgroundEngine {
+    private companion object {
+        const val COLS = 5
+        const val ROWS = 8
+        const val COUNT = COLS * ROWS
+    }
+
+    private var width = 0f
+    private var height = 0f
+    private var k = 1f
+    private var phase = 0f
+    private var tiltX = 0f
+    private var tiltY = 0f
+    private var touchX = 0f
+    private var touchY = 0f
+    private var touchPower = 0f
+
+    private val moduleU = FloatArray(COUNT)
+    private val moduleV = FloatArray(COUNT)
+    private val moduleW = FloatArray(COUNT)
+    private val moduleH = FloatArray(COUNT)
+    private val modulePhase = FloatArray(COUNT)
+    private val moduleX = FloatArray(COUNT)
+    private val moduleY = FloatArray(COUNT)
+    private val moduleEnergy = FloatArray(COUNT)
+    private val railsPath = Path()
+    private val modulesPath = Path()
+    private val packetsPath = Path()
+    private val touchPath = Path()
+    private var fineStroke = Stroke(width = 0.65f)
+    private var mainStroke = Stroke(width = 0.9f)
+    private var glowStroke = Stroke(width = 2.6f)
+
+    init {
+        var row = 0
+        while (row < ROWS) {
+            var col = 0
+            while (col < COLS) {
+                val index = row * COLS + col
+                val a = index + 1f
+                val jx = packSin(a * 12.9898f) * 0.5f
+                val jy = packCos((a + 17f) * 7.233f) * 0.5f
+                moduleU[index] = packClamp((col + 0.5f + jx * 0.22f) / COLS, 0.025f, 0.975f)
+                moduleV[index] = packClamp((row + 0.5f + jy * 0.18f) / ROWS, 0.02f, 0.98f)
+                moduleW[index] = 0.035f + (packSin(a * 3.71f) * 0.5f + 0.5f) * 0.025f
+                moduleH[index] = 0.011f + (packCos(a * 2.97f) * 0.5f + 0.5f) * 0.008f
+                modulePhase[index] = (packSin(a * 5.13f) * 0.5f + 0.5f)
+                col += 1
+            }
+            row += 1
+        }
+    }
+
+    override fun resize(width: Float, height: Float) {
+        if (width <= 0f || height <= 0f) return
+        this.width = width
+        this.height = height
+        val nextK = width / DEMO_BASE_WIDTH
+        if (nextK != k) {
+            k = nextK
+            fineStroke = Stroke(width = 0.65f * k)
+            mainStroke = Stroke(width = 0.9f * k)
+            glowStroke = Stroke(width = 2.6f * k)
+        }
+    }
+
+    override fun update(motion: BackgroundMotion) {
+        val frame = motion.frameFactor
+        phase = (phase + 0.007f * frame) % PACK_TAU
+        tiltX = motion.tiltX
+        tiltY = motion.tiltY
+        touchX = motion.touchX
+        touchY = motion.touchY
+        val target = if (motion.hasTouch) 1f else motion.impulse.coerceIn(0f, 1f)
+        touchPower = max(target, touchPower * (1f - 0.07f * frame).coerceIn(0f, 1f))
+        var i = 0
+        while (i < COUNT) {
+            val x = moduleU[i] * width + tiltX * (moduleV[i] - 0.5f) * 16f * k
+            val y = moduleV[i] * height + tiltY * (moduleU[i] - 0.5f) * 22f * k
+            moduleX[i] = x
+            moduleY[i] = y
+            val dx = (x - touchX) / width
+            val dy = (y - touchY) / height
+            moduleEnergy[i] = packExp(-(dx * dx + dy * dy) * 26f) * touchPower
+            i += 1
+        }
+    }
+
+    override fun draw(scope: DrawScope) {
+        if (width <= 0f || height <= 0f) return
+        val accent = ArenaDesign.Accent
+        val secondary = ArenaDesign.AccentSecondary
+        val border = ArenaDesign.Border
+        val glow = ArenaDesign.Glow.coerceIn(0f, 1f)
+        scope.drawPackBase()
+
+        railsPath.reset()
+        var row = 0
+        while (row < ROWS) {
+            var col = 0
+            while (col < COLS) {
+                val index = row * COLS + col
+                val x = moduleX[index]
+                val y = moduleY[index]
+                val halfW = moduleW[index] * width * 0.58f
+                val halfH = moduleH[index] * height * 0.6f
+                if (col < COLS - 1) {
+                    val nextIndex = index + 1
+                    val nextX = moduleX[nextIndex]
+                    val nextY = moduleY[nextIndex]
+                    val startX = x + halfW
+                    val endX = nextX - moduleW[nextIndex] * width * 0.58f
+                    val elbow = (startX + endX) * 0.5f
+                    railsPath.moveTo(startX, y)
+                    railsPath.lineTo(elbow, y)
+                    railsPath.lineTo(elbow, nextY)
+                    railsPath.lineTo(endX, nextY)
+                }
+                if (row < ROWS - 1 && (row + col) % 2 == 0) {
+                    val nextIndex = index + COLS
+                    val nextY = moduleY[nextIndex]
+                    val elbowY = (y + nextY) * 0.5f
+                    val branchX = x + (moduleX[nextIndex] - x) * 0.32f
+                    railsPath.moveTo(x, y + halfH)
+                    railsPath.lineTo(x, elbowY)
+                    railsPath.lineTo(branchX, elbowY)
+                    railsPath.lineTo(branchX, nextY - moduleH[nextIndex] * height * 0.6f)
+                    railsPath.lineTo(moduleX[nextIndex], nextY - moduleH[nextIndex] * height * 0.6f)
+                }
+                col += 1
+            }
+            row += 1
+        }
+        scope.drawPath(railsPath, border.atAlpha(0.46f), style = fineStroke)
+
+        modulesPath.reset()
+        var i = 0
+        while (i < COUNT) {
+            val oscillation = 0.55f + 0.35f * packSin(phase + modulePhase[i] * PACK_TAU)
+            val build = packClamp(oscillation + moduleEnergy[i] * 0.38f, 0.18f, 1f)
+            val halfW = moduleW[i] * width * build
+            val halfH = moduleH[i] * height * build
+            val cornerX = min(halfW * 0.36f, 7f * k)
+            val cornerY = min(halfH * 0.45f, 5f * k)
+            val left = moduleX[i] - halfW
+            val right = moduleX[i] + halfW
+            val top = moduleY[i] - halfH
+            val bottom = moduleY[i] + halfH
+            modulesPath.moveTo(left, top + cornerY); modulesPath.lineTo(left, top); modulesPath.lineTo(left + cornerX, top)
+            modulesPath.moveTo(right - cornerX, top); modulesPath.lineTo(right, top); modulesPath.lineTo(right, top + cornerY)
+            modulesPath.moveTo(left, bottom - cornerY); modulesPath.lineTo(left, bottom); modulesPath.lineTo(left + cornerX, bottom)
+            modulesPath.moveTo(right - cornerX, bottom); modulesPath.lineTo(right, bottom); modulesPath.lineTo(right, bottom - cornerY)
+            val progress = ((phase * 0.12f + modulePhase[i]) % 1f) * halfW * 1.4f
+            modulesPath.moveTo(moduleX[i] - halfW * 0.65f, moduleY[i])
+            modulesPath.lineTo(moduleX[i] - halfW * 0.65f + progress, moduleY[i])
+            i += 1
+        }
+        if (glow > 0f) scope.drawPath(modulesPath, accent.atAlpha(glowAlpha(glow, 0.085f)), style = glowStroke)
+        scope.drawPath(modulesPath, secondary.atAlpha(0.3f), style = mainStroke)
+
+        packetsPath.reset()
+        i = 0
+        while (i < COUNT) {
+            val phaseAtNode = (phase * 0.17f + modulePhase[i]) % 1f
+            val radius = (1.1f + moduleEnergy[i] * 1.7f) * k
+            val x = moduleX[i] + (phaseAtNode - 0.5f) * moduleW[i] * width * 1.2f
+            val y = moduleY[i]
+            packetsPath.addOval(Rect(x - radius, y - radius, x + radius, y + radius))
+            i += 1
+        }
+        scope.drawPath(packetsPath, accent.atAlpha(0.78f))
+
+        if (touchPower > 0.025f) {
+            touchPath.reset()
+            val radius = min(width, height) * (0.035f + (1f - touchPower) * 0.12f)
+            touchPath.addRect(Rect(touchX - radius * 1.25f, touchY - radius * 0.72f, touchX + radius * 1.25f, touchY + radius * 0.72f))
+            touchPath.addRect(Rect(touchX - radius * 1.72f, touchY - radius, touchX + radius * 1.72f, touchY + radius))
+            scope.drawPath(touchPath, accent.atAlpha(0.18f * touchPower), style = fineStroke)
+        }
+    }
+}
+
+internal fun DrawScope.drawPreviewDistributedNetwork(glow: Float) {
+    val w = size.width
+    val h = size.height
+    val accent = ArenaDesign.Accent
+    val secondary = ArenaDesign.AccentSecondary
+    val g = (glow + ArenaDesign.Glow).coerceIn(0f, 1f)
+    drawPackPreviewBase()
+    val links = Path()
+    val nodePath = Path()
+    var row = 0
+    while (row < 2) {
+        var col = 0
+        while (col < 3) {
+            val x = w * (0.10f + col * 0.40f)
+            val y = h * (0.20f + row * 0.58f)
+            if (col < 2) {
+                links.moveTo(x, y)
+                links.lineTo(x + w * 0.40f, y + h * 0.04f)
+            }
+            if (row < 1) {
+                links.moveTo(x, y)
+                links.lineTo(x + w * 0.03f, y + h * 0.58f)
+            }
+            val r = (min(w, h) * (0.075f + g * 0.025f)).coerceAtLeast(1f)
+            nodePath.addOval(Rect(x - r, y - r, x + r, y + r))
+            col += 1
+        }
+        row += 1
+    }
+    drawPath(links, accent.atAlpha(0.48f), style = Stroke(width = (min(w, h) * 0.03f).coerceAtLeast(0.55f)))
+    drawPath(nodePath, secondary.atAlpha(0.82f))
+    thumbGlow(w * 0.48f, h * 0.49f, w * 0.24f, accent, 0.16f + g * 0.1f)
+}
+
+internal fun DrawScope.drawPreviewBuildField(glow: Float) {
+    val w = size.width
+    val h = size.height
+    val accent = ArenaDesign.Accent
+    val secondary = ArenaDesign.AccentSecondary
+    val border = ArenaDesign.Border
+    val g = (glow + ArenaDesign.Glow).coerceIn(0f, 1f)
+    drawPackPreviewBase()
+    val rails = Path()
+    val modules = Path()
+    var i = 0
+    while (i < 6) {
+        val x = w * (0.11f + (i % 3) * 0.38f)
+        val y = h * (0.16f + (i / 3) * 0.56f)
+        val rw = w * 0.10f
+        val rh = h * 0.12f
+        rails.moveTo(x, y + rh)
+        rails.lineTo(x + w * 0.18f, y + rh)
+        rails.lineTo(x + w * 0.18f, y + h * 0.30f)
+        modules.moveTo(x, y); modules.lineTo(x + rw, y); modules.lineTo(x + rw, y + rh); modules.lineTo(x, y + rh); modules.close()
+        i += 1
+    }
+    drawPath(rails, border.atAlpha(0.55f), style = Stroke(width = (min(w, h) * 0.028f).coerceAtLeast(0.5f)))
+    drawPath(modules, secondary.atAlpha(0.72f), style = Stroke(width = (min(w, h) * 0.035f).coerceAtLeast(0.6f)))
+    thumbGlow(w * 0.68f, h * 0.52f, w * 0.22f, accent, 0.16f + g * 0.1f)
+}
+
 
 @Composable
 fun BackgroundPreviewThumb(
@@ -353,7 +561,6 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
 
         BackgroundStyle.FLOW -> {
             // Поток: три синус-линии и частицы на них.
-            val t = 0f
             for (line in 0 until 3) {
                 val base = (0.34f + line * 0.18f) * h
                 val path = Path()
@@ -361,7 +568,7 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
                 var first = true
                 while (x <= w) {
                     val y = base +
-                        sin((x / w * 6.2f + line * 1.9f + t).toDouble()).toFloat() * h * 0.14f
+                        packSin(x / w * 6.2f + line * 1.9f) * h * 0.14f
                     if (first) {
                         path.moveTo(x, y)
                         first = false
@@ -380,113 +587,10 @@ internal fun DrawScope.drawBackgroundPreview(style: BackgroundStyle, glow: Float
             drawCircle(accent.atAlpha(0.9f), thin * 1.5f, Offset(w * 0.30f, h * 0.70f))
         }
 
-        BackgroundStyle.QUANTUM_GRID -> {
-            // Квантовая решётка: изометрическая сетка от края до края — та же
-            // геометрия, что в полноэкранном движке (ромб накрывает всё поле
-            // миниатюры), с воронкой в правой нижней четверти.
-            val gx = 5
-            val gy = 7
-            val halfDiag = (gx - 1) / 2f + (gy - 1) / 2f
-            val flatten = 0.85f
-            val cosA = 0.6524f
-            val sinA = 0.7578f
-            val targetX = w * 0.5f * 1.06f
-            val targetY = h * 0.5f * 1.06f
-            val stepA = maxOf(targetX / (halfDiag * cosA), targetY / (halfDiag * flatten * sinA))
-            val spanX = stepA / cosA
-            val spanY = stepA * flatten / sinA
-            val cx = w * 0.5f
-            val cy = h * 0.5f
-            val nodeX = FloatArray(gx * gy)
-            val nodeY = FloatArray(gx * gy)
-            for (j in 0 until gy) {
-                for (i in 0 until gx) {
-                    val fx = i - gx / 2f
-                    val fy = j - gy / 2f
-                    val idx = j * gx + i
-                    nodeX[idx] = cx + (fx - fy) * spanX * cosA
-                    nodeY[idx] = cy + (fx + fy) * spanY * sinA
-                    // Воронка: смещение вниз к точке (0.72w, 0.68h).
-                    val dx = nodeX[idx] - w * 0.72f
-                    val dy = nodeY[idx] - h * 0.68f
-                    val d = sqrt((dx * dx + dy * dy).toDouble()).toFloat().coerceAtLeast(1f)
-                    val well = 1f / (1f + (d / (w * 0.22f)) * (d / (w * 0.22f)) * 5f)
-                    nodeY[idx] += well * h * 0.30f
-                    nodeX[idx] += (w * 0.72f - nodeX[idx]) * well * 0.10f
-                }
-            }
-            val links = Path()
-            for (j in 0 until gy) {
-                for (i in 0 until gx) {
-                    val idx = j * gx + i
-                    if (i < gx - 1) {
-                        links.moveTo(nodeX[idx], nodeY[idx])
-                        links.lineTo(nodeX[idx + 1], nodeY[idx + 1])
-                    }
-                    if (j < gy - 1) {
-                        links.moveTo(nodeX[idx], nodeY[idx])
-                        links.lineTo(nodeX[idx + gx], nodeY[idx + gx])
-                    }
-                }
-            }
-            drawPath(links, accent.atAlpha(0.55f), style = Stroke(width = thin * 0.8f))
-            for (idx in nodeX.indices) {
-                drawCircle(accent.atAlpha(0.85f), thin * 1.2f, Offset(nodeX[idx], nodeY[idx]))
-            }
-            drawCircle(secondary.atAlpha(0.95f), thin * 1.6f, Offset(w * 0.72f, h * 0.68f))
-        }
-
-        // --- Лаборатория: пак 1 (5 движков) --------------------------------
-        BackgroundStyle.BUILD_TRACE -> drawPreviewBuild(glow)
-
-        BackgroundStyle.GAUSSIAN_FLOW -> drawPreviewGaussian(glow)
-
-        BackgroundStyle.WAVE_SOLVER -> drawPreviewWave(glow)
-
-        BackgroundStyle.SYNTAX_TREE -> drawPreviewSyntax(glow)
-
-        BackgroundStyle.PHASE_FIELD -> drawPreviewPhase(glow)
-
-        // --- Лаборатория: пак 2 (8 движков) --------------------------------
-        BackgroundStyle.AURORA -> drawPreviewAurora(glow)
-
-        BackgroundStyle.GAUSSIAN_VORTEX -> drawPreviewGaussianVortex(glow)
-
-        BackgroundStyle.VOLUMETRIC_MIST -> drawPreviewVolumetricMist(glow)
-
         BackgroundStyle.DISTRIBUTED_NETWORK -> drawPreviewDistributedNetwork(glow)
 
-        BackgroundStyle.RIPPLE_SURFACE -> drawPreviewRippleSurface(glow)
-
         BackgroundStyle.BUILD_FIELD -> drawPreviewBuildField(glow)
-
-        BackgroundStyle.MERCURY_MEMBRANE -> drawPreviewMercuryMembrane(glow)
-
-        BackgroundStyle.TOPOGRAPHIC_CONTOUR -> drawPreviewTopographicContour(glow)
-
-        // --- Лаборатория: пак 3 (8 CPU-движков) ----------------------------
-        BackgroundStyle.LIVING_SLICE -> drawPreviewLivingSlice(glow)
-
-        BackgroundStyle.FRACTURE -> drawPreviewFracture(glow)
-
-        BackgroundStyle.FILTER -> drawPreviewFilter(glow)
-
-        BackgroundStyle.SPECIMEN -> drawPreviewSpecimen(glow)
-
-        BackgroundStyle.PLATES -> drawPreviewPlates(glow)
-
-        BackgroundStyle.SEDIMENT -> drawPreviewSediment(glow)
-
-        BackgroundStyle.PRESSURE_MEMORY -> drawPreviewPressureMemory(glow)
-
-        BackgroundStyle.REACTIVE_LAYER -> drawPreviewReactiveLayer(glow)
-
-        // --- Лаборатория: AGSL-шейдеры ------------------------------------
-        BackgroundStyle.EXPOSURE -> drawExposurePreview(glow)
-
-        BackgroundStyle.PHASE_SHIFT -> drawPhaseShiftPreview(glow)
     }
-
     // Неоновая тема: лёгкая подсветка краёв миниатюры, как у карточек.
     if (glow > 0f) {
         drawRect(
