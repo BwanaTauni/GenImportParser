@@ -1,0 +1,18 @@
+name: Generate New Keystore
+on:
+  workflow_dispatch:
+
+jobs:
+  keygen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate keystore and pack as artifact
+        run: |
+          keytool -genkeypair -v -keystore prod_key.jks -keyalg RSA -keysize 2048 -validity 10000 -alias genimport_prod -storepass "K9#vP4@mX7!qL2wR8zN5" -keypass "K9#vP4@mX7!qL2wR8zN5" -dname "CN=GenImport, OU=Community, O=GenImport, L=RU, ST=RU, C=RU"
+          base64 -w 0 prod_key.jks > key_b64.txt
+      - name: Upload key_b64.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-signing-key
+          path: key_b64.txt
+          retention-days: 1
