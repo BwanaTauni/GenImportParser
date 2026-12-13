@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -41,6 +42,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,7 +86,9 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -215,8 +220,10 @@ fun CategoryScrubber(
     var laneWidthPx by remember { mutableIntStateOf(0) }
     var dragActive by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
-    var lastScrolledIndex by remember { mutableIntStateOf(-1) }
-    var lastScrollOffset by remember { mutableIntStateOf(0) }
+    // Активная задача ведения списка: держим её в состоянии, чтобы новый
+    // жест или отпускание пальца отменяли старую. Иначе при быстром движении
+    // в очереди копились бы десятки «догоняющих» прокруток.
+    var seekJob by remember { mutableStateOf<Job?>(null) }
     var calloutHeightPx by remember { mutableIntStateOf(0) }
 
     // --- Видимость полосы: скролл или палец держат её на экране ----------
@@ -234,10 +241,19 @@ fun CategoryScrubber(
     }
     // Развёрнутая консоль на экране (список в самом верху): дорожку и триггер
     // опускаем ниже её кнопки `▴`, иначе нажатие перехватывает триггер шкалы.
-    val consoleExpandedNearTop =
-        EventLog.isConsoleExpanded && listState.firstVisibleItemIndex <= 2
-    val railTopInset =
+    //
+    // ВАЖНО: отступ «замораживается» на время жеста. `firstVisibleItemIndex`
+    // меняется прямо во время перетаскивания, и без заморозки шкала уезжала
+    // из-под пальца на 160.dp посреди жеста: палец оставался в прежней точке
+    // экрана, а дорожка под ним уже была другая — отсюда «попап показывал
+    // не ту категорию». Пока палец на шкале, геометрия неподвижна.
+    val consoleExpandedNearTop = EventLog.isConsoleExpanded &&
+        listState.firstVisibleItemIndex <= 2
+    val railTopInsetNow =
         if (consoleExpandedNearTop) RailTopInsetConsoleOpen else RailTopInset
+    // Пока палец на шкале — держим отступ, который был на момент нажатия.
+    var railInsetAtGesture by remember { mutableStateOf<Dp?>(null) }
+    val railTopInset = railInsetAtGesture ?: railTopInsetNow
 
     val laneVisible = visibilityMode == ScrubberVisibility.ALWAYS ||
         dragActive || scrollActive
@@ -261,9 +277,10 @@ fun CategoryScrubber(
     // в 1–2 кадра и рывки линзы.
     //
     // Теперь окно читается только в snapshotFlow (геометрия рисуется через
-    // него) и в жесте (seekTo). Единственные значения, которые остаются
-    // состоянием композиции, — производные величины, обновляемые редко:
-    // число видимых элементов и позиция конца списка.
+    // него) и в жесте — через seekTargetFor/seekLoop на кадрах цикла.
+    // Единственные значения, которые остаются состоянием композиции, —
+    // производные величины, обновляемые редко: число видимых элементов
+    // и позиция конца списка.
 
     /**
      * Позиция списка на линии фокуса в единицах Lazy-индекса, непрерывно
@@ -381,56 +398,117 @@ fun CategoryScrubber(
     val laneHeightPxState = rememberUpdatedState(laneHeightPx)
 
     /**
-     * Перемотка списка под палец с дробным offset.
+     * Куда должен «приехать» список при доле шкалы [fraction].
      *
-     * Считается от той же линии [FOCUS], что и [readFocusPosition]: позиция
-     * раскладывается на целый Lazy-индекс и долю внутри элемента, и offset
-     * ставит эту долю ровно на середину окна. Поэтому категория, которую
-     * палец держит на шкале, оказывается в фокусе, а не под верхним краем.
+     * Возвращает пару «целевой Lazy-индекс + желаемое положение его ВЕРХА
+     * в пикселях от начала окна». Верх, а не центр: `scrollBy` двигает
+     * контент, и именно верх элемента проще всего сопоставить с линией
+     * фокуса — это `focusOffset - withinItem * itemHeight`.
      *
-     * Высота целевого элемента берётся из layoutInfo, если он уже на экране;
-     * иначе — средняя по видимым; иначе — высота окна (нейтральная оценка).
+     * Пара нужна потому, что далёкий элемент ещё не имеет измеренной
+     * высоты: сначала прыгаем к нему `scrollToItem(index, 0)`, а уже
+     * следующим кадром точно доводим `scrollBy` по фактической высоте.
+     * Так длинный перелёт не «ползёт» по одному пункту в кадр.
      */
-    fun seekTo(fraction: Float) {
+    fun seekTargetFor(fraction: Float): Pair<Int, Float>? {
         val segs = segsState.value
         val info = listState.layoutInfo
         val total = info.totalItemsCount
-        if (segs.isEmpty() || total <= 0) return
+        if (segs.isEmpty() || total <= 0) return null
         val viewHeight = (info.viewportEndOffset - info.viewportStartOffset).toFloat()
-        if (viewHeight <= 0f) return
+        if (viewHeight <= 0f) return null
         val focusOffset = viewHeight * FOCUS
         val clamped = fraction.coerceIn(0f, 0.9999f)
         segs.indices.forEach { index ->
             val range = segmentRange(segs, index)
-            if (clamped >= range.start && clamped < range.endInclusive) {
-                val span = segmentSpan(segs, index, total)
-                val share = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
-                val inside = ((clamped - range.start) / share).coerceIn(0f, 1f)
-                val position = segs[index].firstLazyIndex + inside * span
-                val targetIndex = position.toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
-                val withinItem = (position - targetIndex).coerceIn(0f, 1f)
+            if (clamped < range.start || clamped >= range.endInclusive) return@forEach
+            val span = segmentSpan(segs, index, total)
+            val share = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+            val inside = ((clamped - range.start) / share).coerceIn(0f, 1f)
+            val position = segs[index].firstLazyIndex + inside * span
+            val targetIndex = position.toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
+            val withinItem = (position - targetIndex).coerceIn(0f, 1f)
 
-                val infos = info.visibleItemsInfo
-                val itemHeight = infos.firstOrNull { it.index == targetIndex }
-                    ?.size
-                    ?.toFloat()
-                    ?: if (infos.isNotEmpty()) {
-                        infos.sumOf { it.size }.toFloat() / infos.size
-                    } else {
-                        viewHeight
-                    }
-                // Дробная часть позиции превращается в дробный offset:
-                // 0.5 элемента = элемент поднят на половину своей высоты.
-                val scrollOffset = (focusOffset - withinItem * itemHeight).roundToInt()
-
-                if (targetIndex != lastScrolledIndex || scrollOffset != lastScrollOffset) {
-                    lastScrolledIndex = targetIndex
-                    lastScrollOffset = scrollOffset
-                    scope.launch {
-                        listState.scrollToItem(targetIndex, scrollOffset)
-                    }
+            val infos = info.visibleItemsInfo
+            val itemHeight = infos.firstOrNull { it.index == targetIndex }
+                ?.size
+                ?.toFloat()
+                ?: if (infos.isNotEmpty()) {
+                    infos.sumOf { it.size }.toFloat() / infos.size
+                } else {
+                    viewHeight
                 }
-                return
+            return targetIndex to (focusOffset - withinItem * itemHeight)
+        }
+        return null
+    }
+
+    /**
+     * Ведение списка под пальцем — один цикл на весь жест.
+     *
+     * Почему не «один прыжок на каждое событие движения»: `scrollToItem`
+     * принимает offset только в диапазоне [-itemSize, 0], а нам нужно
+     * положительное смещение до середины экрана. LazyColumn молча прижимал
+     * его к нулю — элемент вставал к верхнему краю, и после отпускания
+     * экран «доезжал» вверх. Отсюда прежний рывок.
+     *
+     * Теперь:
+     *  1. если проблема только в пределах текущего окна — считаем честную
+     *     разницу и отдаём её в `scrollBy` (он принимает оба знака);
+     *  2. если цель далеко — прыгаем к ней `scrollToItem(index, 0)`, чтобы
+     *     LazyList её измерил, и на следующем кадре доводим точно;
+     *  3. выход по `contentInView` и по нулевому съеденному расстоянию:
+     *     у края списка цикл не крутится бесконечно.
+     *
+     * Доля пальца читается на каждом кадре, поэтому выноска и содержимое
+     * экрана всегда описывают одну и ту же строку.
+     */
+    fun seekLoop(fractionAt: () -> Float) {
+        seekJob?.cancel()
+        val densityCache = density
+        seekJob = scope.launch {
+            try {
+                // Прыжок к далёкой цели делаем ровно один раз за цикл: повторный
+                // scrollToItem на тот же индекс означал бы, что LazyList не
+                // отдаёт измеренный элемент, и дальше крутиться бессмысленно.
+                var jumpedTo = -1
+                var guard = 0
+                while (isActive && guard < 120) {
+                    guard += 1
+                    val target = seekTargetFor(fractionAt()) ?: break
+                    val (index, desiredTop) = target
+                    val info = listState.layoutInfo
+                    val current = info.visibleItemsInfo.firstOrNull { it.index == index }
+                    if (current == null) {
+                        if (index == jumpedTo) break
+                        jumpedTo = index
+                        // Далеко от окна: ставим его к верхней кромке, чтобы
+                        // LazyList измерил реальную высоту, и доводим следом.
+                        listState.scrollToItem(index, 0)
+                        withFrameNanos { }
+                        continue
+                    }
+                    jumpedTo = -1
+                    /*
+                     * Знак: scrollBy(+d) прокручивает вперёд — контент едет
+                     * вверх, и offset каждого элемента УМЕНЬШАЕТСЯ на d,
+                     * то есть offset' = offset − d. Нам нужно offset' =
+                     * desiredTop, поэтому d = offset − desiredTop. Обратный
+                     * порядок уводил бы список от цели на каждом кадре.
+                     */
+                    val step = (current.offset - desiredTop).roundToInt()
+                    if (step == 0) break
+                    // Шаг ограничен разумным «экраном»: длинная добивка не
+                    // проскакивает цель между двумя далёкими группами.
+                    val limit = with(densityCache) { 480.dp.toPx() }.toInt()
+                    val consumed = listState.scrollBy(
+                        step.coerceIn(-limit, limit).toFloat()
+                    )
+                    if (consumed == 0f) break
+                    withFrameNanos { }
+                }
+            } finally {
+                if (seekJob === coroutineContext[Job]) seekJob = null
             }
         }
     }
@@ -463,22 +541,28 @@ fun CategoryScrubber(
                                     val down = awaitFirstDown(requireUnconsumed = false)
                                     down.consume()
                                     dragActive = true
-                                    lastScrolledIndex = -1
-                                    lastScrollOffset = 0
+                                    // Геометрия шкалы фиксируется на весь жест:
+                                    // иначе дорожка уедет из-под пальца, если
+                                    // посреди перетаскивания изменится высота.
+                                    railInsetAtGesture = railTopInsetNow
                                     val width = size.width.toFloat()
                                     fun fractionAt(x: Float): Float =
                                         (x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
                                     dragFraction = fractionAt(down.position.x)
-                                    seekTo(dragFraction)
+                                    // Цикл читает dragFraction напрямую из состояния:
+                                    // каждый кадр берётся самая свежая доля пальца.
+                                    seekLoop { dragFraction }
                                     try {
                                         drag(down.id) { change ->
                                             change.consume()
                                             dragFraction = fractionAt(change.position.x)
-                                            seekTo(dragFraction)
                                         }
                                     } finally {
+                                        // Отпустили палец: ведение останавливается на
+                                        // достигнутой позиции, догоняющих прокруток нет.
+                                        seekJob?.cancel()
+                                        seekJob = null
                                         dragActive = false
-                                        lastScrolledIndex = -1
                                     }
                                 }
                             }
@@ -523,11 +607,16 @@ fun CategoryScrubber(
                                     if (laneW - down.position.x > hitZone) return@awaitEachGesture
                                     down.consume()
                                     dragActive = true
-                                    lastScrolledIndex = -1
-                                    lastScrollOffset = 0
-                                    val height = laneHeightPxState.value.coerceAtLeast(1)
-                                    dragFraction = yToFraction(down.position.y, height)
-                                    seekTo(dragFraction)
+                                    railInsetAtGesture = railTopInsetNow
+                                    // Высота читается на КАЖДОМ движении пальца, а не
+                                    // захватывается при нажатии: если во время ведения
+                                    // раскроется консоль и шкала переедет вниз, привязка
+                                    // к старой высоте дала бы неверную категорию.
+                                    dragFraction = yToFraction(
+                                        down.position.y,
+                                        laneHeightPxState.value
+                                    )
+                                    seekLoop { dragFraction }
                                     var traveled = 0f
                                     try {
                                         drag(down.id) { change ->
@@ -536,10 +625,15 @@ fun CategoryScrubber(
                                                 traveled,
                                                 abs(change.position.y - down.position.y)
                                             )
-                                            dragFraction = yToFraction(change.position.y, height)
-                                            seekTo(dragFraction)
+                                            dragFraction = yToFraction(
+                                                change.position.y,
+                                                laneHeightPxState.value
+                                            )
                                         }
                                     } finally {
+                                        seekJob?.cancel()
+                                        seekJob = null
+                                        railInsetAtGesture = null
                                         val wasTap = traveled < with(density) { 6.dp.toPx() }
                                         val tappedStyle = segsStyleTapJump(style)
                                         if (wasTap && tappedStyle) {
@@ -547,7 +641,8 @@ fun CategoryScrubber(
                                             val padPx = with(density) { 13.dp.toPx() }
                                             val rows = rowCenters(
                                                 count = segsState.value.size,
-                                                heightPx = height.toFloat(),
+                                                heightPx = laneHeightPxState.value.toFloat()
+                                                    .coerceAtLeast(1f),
                                                 padPx = padPx
                                             )
                                             val tapped = rows.indices.minByOrNull {
@@ -555,21 +650,42 @@ fun CategoryScrubber(
                                             } ?: 0
                                             val seg = segsState.value.getOrNull(tapped)
                                             if (seg != null) {
+                                                val info = listState.layoutInfo
+                                                val total = info.totalItemsCount
                                                 val span = segmentSpan(
                                                     segsState.value,
                                                     tapped,
-                                                    listState.layoutInfo.totalItemsCount
+                                                    total
                                                 )
-                                                val target = seg.firstLazyIndex + span / 2
+                                                // Середина категории едет на линию фокуса,
+                                                // а не к верхнему краю: тап и перетаскивание
+                                                // в итоге дают одну и ту же картину.
+                                                val targetIndex = (seg.firstLazyIndex + span / 2)
+                                                    .coerceIn(0, (total - 1).coerceAtLeast(0))
+                                                val viewH =
+                                                    (info.viewportEndOffset - info.viewportStartOffset)
+                                                        .toFloat()
+                                                val focusPx = viewH * FOCUS
+                                                val current = info.visibleItemsInfo
+                                                    .firstOrNull { it.index == targetIndex }
+                                                // Тот же закон, что в seekLoop:
+                                                // d = текущий верх − желаемый верх.
+                                                val delta = if (current != null) {
+                                                    (current.offset - focusPx).roundToInt()
+                                                } else {
+                                                    0
+                                                }
                                                 scope.launch {
-                                                    listState.scrollToItem(
-                                                        target.coerceAtLeast(0)
-                                                    )
+                                                    if (current != null) {
+                                                        listState.scrollBy(delta.toFloat())
+                                                    } else {
+                                                        listState.scrollToItem(targetIndex)
+                                                    }
                                                 }
                                             }
                                         }
                                         dragActive = false
-                                        lastScrolledIndex = -1
+                                        railInsetAtGesture = null
                                     }
                                 }
                             }

@@ -525,8 +525,14 @@ private fun SelectorRowContent(
     horizontalPadding: Dp = 6.dp
 ) {
     Row(
+        // fillMaxHeight — принципиально: без него Row ужимается по высоте
+        // самого текста (~15.dp) и прижимается к ВЕРХНЕМУ краю строки
+        // лотка, из-за чего название и мини-превью выглядели «выше центра».
+        // С заполнением по высоте CenterVertically ставит всё ровно
+        // посередине между краями строки.
         modifier = modifier
             .fillMaxWidth()
+            .fillMaxHeight()
             .clip(ArenaDesign.Shape)
             .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically
@@ -610,7 +616,8 @@ private fun ThemeStyleTray(
                 .fillMaxWidth()
                 .height(36.dp)
                 .clip(ArenaDesign.Shape)
-                .clickable { onPick(style) }
+                .clickable { onPick(style) },
+            contentAlignment = Alignment.CenterStart
         ) {
             SelectorRowContent(
                 label = style.label,
@@ -643,7 +650,8 @@ private fun ScrubberStyleTray(
                 .fillMaxWidth()
                 .height(34.dp)
                 .clip(ArenaDesign.Shape)
-                .clickable { onPick(style) }
+                .clickable { onPick(style) },
+            contentAlignment = Alignment.CenterStart
         ) {
             SelectorRowContent(
                 label = style.label,
@@ -677,7 +685,8 @@ private fun BackgroundStyleTray(
                 .fillMaxWidth()
                 .height(38.dp)
                 .clip(ArenaDesign.Shape)
-                .clickable { onPick(style) }
+                .clickable { onPick(style) },
+            contentAlignment = Alignment.CenterStart
         ) {
             SelectorRowContent(
                 label = style.label,

@@ -84,7 +84,7 @@ app/src/main/java/com/genimport/parser/
 │                                                миниатюр 36×24 dp.
 │
 ├── ui/components/                               КОМПОНЕНТЫ КАТАЛОГА
-│   ├── CategoryScrubber.kt                1 987  Тактильная скроллер-карта на 7 стилей
+│   ├── CategoryScrubber.kt                2 093  Тактильная скроллер-карта на 7 стилей
 │   │                                            (Радар, Метки, Стекло-карта, Веер,
 │   │                                            Бар-карта, Минимал, Индекс)
 │   │                                            + плавающая кнопка ScrollToTopButton.
@@ -101,7 +101,7 @@ app/src/main/java/com/genimport/parser/
                                                   GroupPickerDialog, OtaUpdateDialog.
 ```
 
-**Итого:** 18 файлов, 11 290 строк.
+**Итого:** 18 файлов, 11 405 строк.
 
 ### Правила зависимостей
 
@@ -461,7 +461,7 @@ BackgroundStyle.NEW_CONCEPT -> MyConceptEngine(motion)
 
 ## 6. Сборка и релиз
 
-Версия приходит из GitHub Actions: `versionName = "2.2.<GITHUB_RUN_NUMBER>"`,
+Версия приходит из GitHub Actions: `versionName = "2.3.<GITHUB_RUN_NUMBER>"`,
 `versionCode` — тот же номер прогона. OTA-апдейтер сравнивает
 `BuildConfig.VERSION_CODE` с маркером `BUILD_CODE` в теле релиза.
 
