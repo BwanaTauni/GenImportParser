@@ -149,7 +149,7 @@ object ParserEngine : SiteSourceAdapter {
             onProgress(ParseProgress(message = "Загрузка главной страницы…"))
             EventLog.liveStatus = "Загрузка главной страницы…"
 
-            val home: Document? = fetchDocument(CatalogConfig.BASE_URL)
+            val home: Document? = fetchDocument(CatalogConfig.BASE_URL, "Главная страница")
             if (home == null) {
                 onProgress(
                     ParseProgress(
@@ -176,6 +176,22 @@ object ParserEngine : SiteSourceAdapter {
             val collected = mutableListOf<Product>()
             val globalSeen = HashSet<String>()
 
+            /*
+             * Счётчики неполноты обхода.
+             *
+             * `networkErrors` — категории/страницы, которые не удалось
+             * получить по сети (обрыв, таймаут, 4xx/5xx). `failedCategories`
+             * — сколько категорий в итоге осталось не досмотрено.
+             *
+             * Эти два числа решают, можно ли считать недостижимые товары
+             * «снятыми с витрины». Если сеть моргнула и категория не
+             * открылась, её товары никуда не делись — просто мы их не
+             * видели. Пометить их отсутствующими значило бы устроить
+             * массовую ложную распродажу при одном таймауте.
+             */
+            var networkErrors = 0
+            var failedCategories = 0
+
             categories.forEachIndexed { index, category ->
                 val categorySeen = HashSet<String>()
                 val categoryProducts = mutableListOf<Product>()
@@ -197,14 +213,41 @@ object ParserEngine : SiteSourceAdapter {
 
                     delay(CatalogConfig.REQUEST_DELAY_MS)
 
-                    val document: Document? = fetchDocument(pageUrl)
-                    if (document == null) break
+                    val document: Document? = fetchDocument(
+                        pageUrl,
+                        "Категория ${category.title} · стр. $page"
+                    )
+                    if (document == null) {
+                        /*
+                         * Страница не получена по сети. Это НЕ конец категории:
+                         * пагинация могла кончиться раньше, но мог и сервер
+                         * ответить 500 на середине. Помечаем обход неполным и
+                         * выходим из цикла страниц этой категории.
+                         */
+                        networkErrors += 1
+                        if (page == 1) failedCategories += 1
+                        break
+                    }
 
                     val cards = findCards(document)
                     if (cards.isEmpty()) break
 
                     var addedOnPage = 0
                     for (card in cards) {
+                        /*
+                         * URL карточки фиксируется ДО разбора.
+                         *
+                         * `parseCard` возвращает null на битой карточке: нет
+                         * ссылки, пустое название, цена 0. Но сама карточка
+                         * на сайте ЕСТЬ — значит её товар не «снят с витрины»,
+                         * просто конкретная запись не разобралась. Если бы мы
+                         * опирались только на успешно разобранные товары, то
+                         * на следующем шаге такие позиции попали бы в список
+                         * «исчезнувших» и получили ложный inStock = false.
+                         */
+                        val cardUrl = cardUrlOf(card, pageUrl)
+                        if (cardUrl != null) globalSeen.add(cardUrl)
+
                         val product = parseCard(card, pageUrl) ?: continue
                         if (categorySeen.add(product.url)) {
                             addedOnPage++
@@ -244,8 +287,77 @@ object ParserEngine : SiteSourceAdapter {
 
             val priceDropUrls = computePriceDropUrls(existing, collected)
             val prepared = preserveUserState(existing, collected)
-            val merged = CatalogStorage.merge(existing, prepared, priceDropUrls)
-            CatalogStorage.save(context, merged)
+            /*
+             * mergeAndSave, а не merge + save по отдельности.
+             *
+             * Обход каталога идёт десятки секунд, и всё это время `existing`
+             * — устаревший снимок: пользователь успевает отметить избранное,
+             * отправить товар в архив или задать ручную группу. Прежняя
+             * пара `CatalogStorage.save(context, merge(existing, ...))`
+             * затирала такие правки: merge считал их по старому снимку.
+             *
+             * Теперь слияние и запись идут одной транзакцией под мьютексом,
+             * а актуальное состояние читается внутри неё, а не за минуту
+             * до сети.
+             */
+            var merged = CatalogStorage.mergeAndSave(context, prepared, priceDropUrls)
+
+            /*
+             * Товары, которых больше нет ни в одной категории сайта.
+             *
+             * Считаем «пропавшими» те записи базы, чей URL не встретился ни
+             * разу за весь обход. Раньше они оставались в базе с прежним
+             * `inStock = true` навсегда: товар убрали с витрины, а приложение
+             * продолжало показывать его как доступный к заказу.
+             *
+             * Условие безопасности — обход должен быть полным:
+             *  - ни одной сетевой ошибки (`networkErrors == 0`);
+             *  - ни одна категория не осталась недосмотренной.
+             * При обрыве сети или ответе 500 часть каталога просто не видна,
+             * и «снятие с витрины» превратилось бы в массовую ложную
+             * распродажу по одному таймауту.
+             *
+             * Пользовательские метки (избранное, архив, ручная группа)
+             * не трогаются — меняется только признак наличия.
+             */
+            val vanishedUrls = if (networkErrors == 0 && failedCategories == 0) {
+                merged.asSequence()
+                    .filter { product -> product.inStock && product.url !in globalSeen }
+                    .map { product -> product.url }
+                    .toList()
+            } else {
+                emptyList()
+            }
+
+            if (vanishedUrls.isNotEmpty()) {
+                val vanished = vanishedUrls.toSet()
+                merged = CatalogStorage.updateAll(context) { product ->
+                    if (product.url in vanished) product.copy(inStock = false) else product
+                }
+                merged.filter { product -> product.url in vanished }.forEach { product ->
+                    EventLog.log(
+                        LogKind.INFO,
+                        "[НАЛИЧИЕ]",
+                        product.subGroupName,
+                        "${product.title} снят с витрины"
+                    )
+                }
+            } else if (networkErrors > 0 || failedCategories > 0) {
+                /*
+                 * Обход неполный, но пропавших товаров мы всё равно не
+                 * размечаем: в консоль уходит явное предупреждение, чтобы
+                 * пользователь понимал, почему каталог мог «поредеть» не
+                 * полностью и почему старые позиции остались в базе.
+                 */
+                EventLog.log(
+                    LogKind.INFO,
+                    "[ПАРСЕР]",
+                    "Обход неполный",
+                    "сеть: ошибок $networkErrors, категорий не досмотрено $failedCategories — " +
+                        "товары не снимались с витрины"
+                )
+            }
+
             val result = sortByDiscount(merged)
 
             val newCount = result.count { product -> product.isNew }
@@ -391,27 +503,50 @@ object ParserEngine : SiteSourceAdapter {
      * Возвращает `null`, только если подключились с ошибкой: разбирать
      * страницу ошибки бессмысленно, а обход категории на этом прерывается.
      */
-    private fun fetchDocument(url: String): Document? {
+    private fun fetchDocument(url: String, label: String = ""): Document? {
+        val where = label.ifBlank { url.substringAfterLast('/').ifBlank { url.take(64) } }
         val response: Connection.Response = try {
             newConnection(url).execute()
         } catch (e: Exception) {
+            /*
+             * Исключение на уровне соединения раньше возвращало null молча:
+             * в консоли не оставалось ни следа, и «категория пуста» выглядела
+             * как пустая категория, а не как обрыв сети. Теперь это явная
+             * строка [ОШИБКА], и обход помечается неполным на месте вызова.
+             */
+            EventLog.log(
+                LogKind.INFO,
+                "[ОШИБКА]",
+                "$where: сеть недоступна",
+                e.message.orEmpty().ifBlank { e.javaClass.simpleName }
+            )
             return null
         }
         val status = response.statusCode()
-        if (status !in 200..299) {
-            // Тело ответа не разбираем: на 404/500 там страница ошибки,
-            // а не каталог, и «пустая категория» в логе была бы ложью.
+        if (status != 200) {
+            /*
+             * Тело ответа не разбираем: на 404/500 там страница ошибки,
+             * а не каталог, и «пустая категория» в логе была бы ложью.
+             * Код возвращается в консоль с названием категории — иначе
+             * непонятно, какой именно раздел не отдался.
+             */
             EventLog.log(
                 LogKind.INFO,
-                "[СЕТЬ]",
-                "HTTP $status",
-                url.substringAfterLast('/').ifBlank { url.take(64) }
+                "[ОШИБКА]",
+                "$where: код $status",
+                url
             )
             return null
         }
         return try {
             response.parse()
         } catch (e: Exception) {
+            EventLog.log(
+                LogKind.INFO,
+                "[ОШИБКА]",
+                "$where: разбор HTML",
+                e.message.orEmpty().ifBlank { e.javaClass.simpleName }
+            )
             null
         }
     }
@@ -478,6 +613,26 @@ object ParserEngine : SiteSourceAdapter {
      * Разбор одной карточки товара с немедленной автокаталогизацией.
      * null — если это не товар (нет ссылки, названия или цены).
      */
+    /**
+     * URL карточки товара — без разбора остальных полей.
+     *
+     * Нужен отдельно от [parseCard], чтобы отметить «этот товар на витрине
+     * есть» даже когда карточка не разобралась целиком (нет цены, пустое
+     * название). Иначе такие позиции выглядели бы исчезнувшими с сайта и
+     * получали ложный признак «нет в наличии».
+     *
+     * Возвращает null, если ссылки в карточке нет вовсе.
+     */
+    private fun cardUrlOf(card: Element, pageUrl: String): String? {
+        val link = PRODUCT_LINK_SELECTORS.firstNotNullOfOrNull { selector ->
+            card.selectFirst(selector)?.takeIf { it.attr("href").isNotBlank() }
+        } ?: return null
+        val url = normalizeUrl(resolveUrl(pageUrl, link.attr("href").trim()))
+        return url.takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
+        }
+    }
+
     private fun parseCard(card: Element, pageUrl: String): Product? {
         val link = PRODUCT_LINK_SELECTORS.firstNotNullOfOrNull { selector ->
             card.selectFirst(selector)?.takeIf { it.attr("href").isNotBlank() }

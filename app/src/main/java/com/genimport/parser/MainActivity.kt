@@ -363,7 +363,7 @@ fun GenImportParserScreen(modifier: Modifier = Modifier) {
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
-    fun applyStorage(block: () -> List<Product>) {
+    fun applyStorage(block: suspend () -> List<Product>) {
         scope.launch {
             products = withContext(Dispatchers.IO) { block() }
         }
@@ -379,7 +379,7 @@ fun GenImportParserScreen(modifier: Modifier = Modifier) {
         prefix: String,
         subject: String,
         detail: String,
-        block: () -> List<Product>?
+        block: suspend () -> List<Product>?
     ) {
         EventLog.log(logKind, prefix, subject, detail)
         scope.launch {

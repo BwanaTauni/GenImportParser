@@ -101,7 +101,7 @@ app/src/main/java/com/genimport/parser/
                                                   GroupPickerDialog, OtaUpdateDialog.
 ```
 
-**Итого:** 18 файлов, 11 405 строк.
+**Итого:** 18 файлов, 11 880 строк.
 
 ### Правила зависимостей
 

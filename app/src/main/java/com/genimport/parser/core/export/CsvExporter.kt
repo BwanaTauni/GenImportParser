@@ -31,19 +31,66 @@ private val FORMULA_PREFIXES = setOf('=', '+', '-', '@')
  * Экранирование значения для CSV с разделителем «;».
  *
  * Защита от инъекций: если значение начинается с `=`, `+`, `-` или `@`,
- * перед ним ставится апостроф — Excel показывает такой текст как есть,
- * а не вычисляет его. Проверка идёт до кавычек, чтобы префикс попал
- * внутрь квотированного поля, а не оказался снаружи.
+ * перед ним ставится апостроф — Excel и LibreOffice показывают такой текст
+ * как есть, а не вычисляют его. Проверка идёт до кавычек, чтобы префикс
+ * попал внутрь квотированного поля, а не оказался снаружи.
+ *
+ * Апостроф ставится ТОЛЬКО перед текстом. Число, начинающееся с минуса
+ * (`-1 950,00`), формулой не станет: Excel разберёт его как число, и
+ * лишний апостроф превратил бы цену в текстовую строку — ломался бы
+ * фильтр по цене и суммирование. Поэтому числовые значения (и всё, что
+ * похоже на число) проходят без префикса.
+ *
+ * Это не ослабление защиты: инъекция возможна там, где содержимое поля
+ * контролирует автор сайта или пользователь — то есть в текстовых полях
+ * (название, группа, подгруппа, алиасы, URL). Проверка на «число ли это»
+ * строгая: только цифры, разделители, пробелы и знак.
  */
 fun csvEscape(value: Any?): String {
     val raw = value?.toString().orEmpty()
-    val text = if (raw.isNotEmpty() && raw[0] in FORMULA_PREFIXES) "'" + raw else raw
+    val isNumber = value is Number || looksLikeNumber(raw)
+    val needsGuard = raw.isNotEmpty() && raw[0] in FORMULA_PREFIXES && !isNumber
+    val text = if (needsGuard) "'" + raw else raw
     val mustQuote = text.any { it == '"' || it == CSV_SEPARATOR || it == '\n' || it == '\r' }
     return if (mustQuote) {
         "\"" + text.replace("\"", "\"\"") + "\""
     } else {
         text
     }
+}
+
+/**
+ * Похоже ли значение на числовое в том виде, в каком его ждёт таблица:
+ * `1234,50`, `-1950.00`, `1 234,5`, `+7`, `12 %`. Знак минус/плюс допустим
+ * только как первый символ — на него и смотрит [csvEscape].
+ */
+private fun looksLikeNumber(raw: String): Boolean {
+    if (raw.isEmpty()) return false
+    /*
+     * Плюс НЕ считается числовым знаком: `+7 999` — это телефон, и
+     * пропустить его без апострофа значит открыть ровно тот вектор
+     * инъекции, от которого защищаемся (`+` — формула «сложить»).
+     * Минус пропускаем только в начале: иначе `-Аспарагин` и `-1 950,00`
+     * не различить.
+     */
+    var start = 0
+    if (raw[0] == '-') start = 1
+    if (start >= raw.length) return false
+    var seenDigit = false
+    var seenSeparator = false
+    for (index in start until raw.length) {
+        when (val ch = raw[index]) {
+            in '0'..'9' -> seenDigit = true
+            ' ', '\u00A0' -> Unit
+            ',', '.' -> {
+                if (seenSeparator) return false
+                seenSeparator = true
+            }
+            '%' -> if (index != raw.lastIndex) return false
+            else -> return false
+        }
+    }
+    return seenDigit
 }
 
 /** Полное содержимое CSV-файла (без BOM, BOM добавляется при записи в Downloads). */

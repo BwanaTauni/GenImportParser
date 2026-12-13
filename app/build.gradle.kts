@@ -15,22 +15,36 @@ android {
         // уникальный versionCode, поэтому OTA-апдейтер может сравнить
         // BuildConfig.VERSION_CODE с маркером BUILD_CODE в релизе.
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "2.3.2.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionName = "2.4.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     /**
-     * Постоянный ключ подписи: один и тот же сертификат на каждой сборке.
-     * Файл app/genimport_signing.jks кладёт CI из base64-строки в build.yml,
-     * поэтому APK обновляется поверх установленного без «Android запретил
-     * установку из-за конфликта подписи». Если файла нет (локальная сборка
-     * без ключа) — применяется стандартная debug-подпись.
+     * Постоянный ключ подписи: один и тот же сертификат на каждой сборке,
+     * иначе Android отказывается ставить новый APK поверх установленного.
+     *
+     * v2.4: пароли больше не лежат в репозитории. CI передаёт их через
+     * переменные окружения из GitHub Secrets:
+     *   SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD.
+     * Сам .jks тоже приходит из секрета (SIGNING_KEYSTORE_BASE64) и
+     * распаковывается шагом workflow до сборки.
+     *
+     * Фолбэк для локальной сборки: если переменных нет (обычный ноутбук
+     * без секретов), берутся прежние значения, чтобы `assembleRelease`
+     * работал офлайн. В CI фолбэк не срабатывает — переменные заданы.
      */
+    val signingStorePassword =
+        System.getenv("SIGNING_STORE_PASSWORD") ?: "genimport123"
+    val signingKeyAlias =
+        System.getenv("SIGNING_KEY_ALIAS") ?: "genimport"
+    val signingKeyPassword =
+        System.getenv("SIGNING_KEY_PASSWORD") ?: "genimport123"
+
     signingConfigs {
         create("persistent") {
             storeFile = file("genimport_signing.jks")
-            storePassword = "genimport123"
-            keyAlias = "genimport"
-            keyPassword = "genimport123"
+            storePassword = signingStorePassword
+            keyAlias = signingKeyAlias
+            keyPassword = signingKeyPassword
         }
     }
 

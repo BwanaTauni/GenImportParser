@@ -3,6 +3,8 @@ package com.genimport.parser.core.model
 import android.content.Context
 import com.genimport.parser.core.CatalogCategorizer
 import com.genimport.parser.core.CatalogService
+import com.genimport.parser.core.log.EventLog
+import com.genimport.parser.core.log.LogKind
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
 import java.io.File
@@ -10,6 +12,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Универсальная модель каталога: товар, ссылка категории, прогресс парсинга,
@@ -235,7 +239,40 @@ object CatalogStorage {
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val productListType = object : TypeToken<MutableList<Product>>() {}.type
     private val jsonListType = object : TypeToken<MutableList<ProductJson>>() {}.type
-    private val lock = Any()
+
+    /**
+     * Единая блокировка над базой. Раньше здесь был `synchronized(lock)`:
+     * он держит МОНИТОР ПОТОКА, поэтому пока один тап писал файл, второй
+     * тап и парсинг стояли в очереди на потоке. Заменено на [Mutex] —
+     * приостановка корутины вместо блокировки потока: UI-поток и пул IO
+     * не заняты ожиданием, а порядок операций тот же, что и раньше.
+     *
+     * Все публичные операции (load/save/update*) берут этот мьютекс.
+     * `load` вызывается внутри `updateAll`, поэтому внутренняя версия
+     * выделена в [loadLocked] — повторный захват того же мьютекса из
+     * другой корутины поймал бы взаимоблокировку.
+     */
+    private val mutex = Mutex()
+
+    /**
+     * Кэш загруженной базы в памяти.
+     *
+     * Раньше каждый тап по звёздочке или архиву заново читал и парсил
+     * `catalog_db.json` через `gson.fromJson` на 180+ товаров, а затем
+     * прогонял каждый товар через `migrate` — то есть через классификатор
+     * с его 159 регулярками. Теперь база парсится один раз и живёт в
+     * памяти: тап меняет поле в готовом списке и пишет файл.
+     *
+     * `null` означает «ещё не читали»; пустой список — валидное состояние
+     * (база очищена пользователем), и его тоже нужно кэшировать, иначе
+     * каждый такой тап снова читал бы диск.
+     */
+    private var cachedProducts: List<Product>? = null
+
+    /** Сбрасывает кэш: следующий `load` перечитает файл с диска. */
+    fun invalidateCache() {
+        cachedProducts = null
+    }
 
     fun databaseFile(context: Context): File =
         File(context.filesDir, CatalogConfig.DB_FILE_NAME)
@@ -257,24 +294,61 @@ object CatalogStorage {
      * Если не читается ни один, возвращается пустой список — вызывающий код
      * трактует это как первый запуск и наполняет базу заново.
      */
-    fun load(context: Context): List<Product> = synchronized(lock) {
+    suspend fun load(context: Context): List<Product> = mutex.withLock {
+        loadLocked(context)
+    }
+
+    /**
+     * Чтение без захвата мьютекса: вызывается только из операций, которые
+     * уже держат [mutex] ([load], `updateAll`, `save`-цепочки при миграции).
+     * Отдельный метод нужен, чтобы `updateAll` не пытался захватить тот же
+     * мьютекс второй раз — для [Mutex] это гарантированная взаимоблокировка.
+     */
+    private fun loadLocked(context: Context): List<Product> {
+        cachedProducts?.let { cached -> return cached }
+
         val target = databaseFile(context)
-        if (!target.exists()) {
+        val loaded = if (!target.exists()) {
             recoverFromBackup(context).ifEmpty { recoverFromTemp(context) }
         } else {
             try {
                 val parsed: MutableList<ProductJson>? =
                     gson.fromJson(target.readText(Charsets.UTF_8), jsonListType)
-                val loaded = parsed.orEmpty()
+                val raw = parsed.orEmpty()
                     .map { json -> json.toProduct() }
                     .filter { product -> product.url.isNotBlank() }
-                val migrated = loaded.map { product -> migrate(product) }
-                if (migrated != loaded) save(context, migrated)
+                val migrated = raw.map { product -> migrate(product) }
+                if (migrated != raw) {
+                    // Миграция меняет данные — сразу фиксируем результат на
+                    // диске. saveLocked, а не save: мьютекс уже наш.
+                    saveLocked(context, migrated)
+                }
                 migrated
             } catch (e: Exception) {
-                recoverFromBackup(context).ifEmpty { recoverFromTemp(context) }
+                /*
+                 * Основной файл не читается (битый JSON, обрыв записи,
+                 * повреждённая файловая система). Поднимаем резервную копию
+                 * и, если она валидна, немедленно восстанавливаем из неё
+                 * рабочий файл — иначе следующее сохранение сняло бы .bak
+                 * с уже испорченной базы, и спасать стало бы нечего.
+                 */
+                val recovered = recoverFromBackup(context).ifEmpty {
+                    recoverFromTemp(context)
+                }
+                if (recovered.isNotEmpty()) {
+                    saveLocked(context, recovered)
+                    EventLog.log(
+                        LogKind.INFO,
+                        "[БАЗА]",
+                        "Восстановлено из копии",
+                        "товаров: ${recovered.size}"
+                    )
+                }
+                recovered
             }
         }
+        cachedProducts = loaded
+        return loaded
     }
 
     /**
@@ -349,11 +423,21 @@ object CatalogStorage {
      * как список товаров. Иначе бэкапом стал бы уже битый файл, и спасать
      * было бы нечего — в этом случае старый `.bak` остаётся нетронутым.
      */
-    fun save(context: Context, products: List<Product>) {
-        synchronized(lock) {
-            val target = databaseFile(context)
-            val tmp = tempFile(context)
-            val json = gson.toJson(products, productListType)
+    suspend fun save(context: Context, products: List<Product>) = mutex.withLock {
+        saveLocked(context, products)
+    }
+
+    /**
+     * Запись без захвата мьютекса — только для вызовов, которые его уже
+     * держат (`loadLocked`, `updateAll`). Порядок шагов прежний:
+     * tmp -> flush -> резервная копия -> rename. Кэш обновляется сразу
+     * после записи: на диске и в памяти оказывается один и тот же список.
+     */
+    private fun saveLocked(context: Context, products: List<Product>) {
+        val target = databaseFile(context)
+        val tmp = tempFile(context)
+        val json = gson.toJson(products, productListType)
+        try {
             tmp.outputStream().bufferedWriter(Charsets.UTF_8).use { writer ->
                 writer.write(json)
                 writer.flush()
@@ -365,6 +449,21 @@ object CatalogStorage {
             if (!tmp.renameTo(target)) {
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+            cachedProducts = products
+        } catch (e: Exception) {
+            /*
+             * Диск переполнен или файл занят: кэш НЕ трогаем, иначе UI
+             * показал бы изменение, которого нет в базе, и после перезапуска
+             * оно бы молча пропало. Событие уходит в консоль, экран получит
+             * прежний список из updateAll.
+             */
+            EventLog.log(
+                LogKind.INFO,
+                "[БАЗА]",
+                "Ошибка записи",
+                e.message.orEmpty().ifBlank { "файл недоступен" }
+            )
+            throw e
         }
     }
 
@@ -453,14 +552,79 @@ object CatalogStorage {
         return merged.values.sortedByDescending { product -> product.discountPercent }
     }
 
-    internal fun updateAll(context: Context, transform: (Product) -> Product): List<Product> {
-        val updated = load(context).map(transform)
-        save(context, updated)
-        return updated
+    /**
+     * Атомарное изменение всей базы: читает АКТУАЛЬНОЕ состояние, применяет
+     * [transform] и пишет результат — всё под одним захватом [mutex].
+     *
+     * Раньше здесь стояло `load` + `save` двумя отдельными вызовами. Между
+     * ними успевал вклиниться второй тап (или парсинг), и последняя запись
+     * затирала первую: отметили два товара в избранное быстро — оставался
+     * один. Теперь оба шага неразделимы.
+     *
+     * Внутри используются [loadLocked]/[saveLocked]: публичные версии взяли
+     * бы тот же мьютекс второй раз, а [Mutex] не реентрантен.
+     */
+    internal suspend fun updateAll(
+        context: Context,
+        transform: (Product) -> Product
+    ): List<Product> = mutex.withLock {
+        updateAllLocked(context, transform)
+    }
+
+    /**
+     * Тело [updateAll] без захвата мьютекса — для составных операций,
+     * которые уже держат [mutex] и внутри меняют НЕ ТОЛЬКО каталог, но и
+     * дерево групп (`deleteCustomGroup`, `assignCustomPath`). Для них важно,
+     * чтобы обе записи — дерева и каталога — шли одной критической секцией:
+     * иначе между ними могла вклиниться другая операция.
+     */
+    private fun updateAllLocked(
+        context: Context,
+        transform: (Product) -> Product
+    ): List<Product> {
+        val current = loadLocked(context)
+        val updated = current.map(transform)
+        return try {
+            saveLocked(context, updated)
+            updated
+        } catch (e: Exception) {
+            /*
+             * Запись не удалась (нет места / файл занят). Возвращаем то, что
+             * реально лежит в базе: экран не покажет изменение, которого
+             * нет на диске, и не «потеряет» его молча после перезапуска.
+             */
+            current
+        }
+    }
+
+    /**
+     * Слияние свежей выгрузки парсера с базой — одной транзакцией.
+     *
+     * Это то место, где правки пользователя терялись чаще всего: парсер
+     * делал `load` перед сетью (сотни запросов, десятки секунд), затем
+     * `merge` и `save` уже с устаревшим снимком. Всё, что пользователь
+     * успел отметить за это время — избранное, архив, ручная группа, —
+     * молча откатывалось.
+     *
+     * Теперь снимок берётся ВНУТРИ блокировки и прямо перед записью:
+     * список из сети (параметр [incoming]) — это только данные витрины,
+     * а состояние пользователя читается из актуального кэша.
+     *
+     * @return итоговая база, отсортированная по убыванию скидки.
+     */
+    suspend fun mergeAndSave(
+        context: Context,
+        incoming: List<Product>,
+        priceDropUrls: Set<String> = emptySet()
+    ): List<Product> = mutex.withLock {
+        val live = loadLocked(context)
+        val merged = merge(live, incoming, priceDropUrls)
+        saveLocked(context, merged)
+        merged
     }
 
     /** Массовое архивирование / разархивирование всей верхней группы. */
-    fun setGroupArchived(context: Context, groupName: String, archived: Boolean): List<Product> =
+    suspend fun setGroupArchived(context: Context, groupName: String, archived: Boolean): List<Product> =
         updateAll(context) { product ->
             if (product.groupName.equals(groupName, ignoreCase = true)) {
                 product.copy(isArchived = archived)
@@ -470,7 +634,7 @@ object CatalogStorage {
         }
 
     /** Массовое архивирование / разархивирование подгруппы во всех группах. */
-    fun setSubGroupArchived(context: Context, subGroupName: String, archived: Boolean): List<Product> =
+    suspend fun setSubGroupArchived(context: Context, subGroupName: String, archived: Boolean): List<Product> =
         updateAll(context) { product ->
             if (product.subGroupName.equals(subGroupName, ignoreCase = true)) {
                 product.copy(isArchived = archived)
@@ -480,7 +644,7 @@ object CatalogStorage {
         }
 
     /** Массовое архивирование / разархивирование подгруппы внутри конкретной группы. */
-    fun setSubGroupArchived(
+    suspend fun setSubGroupArchived(
         context: Context,
         groupName: String,
         subGroupName: String,
@@ -495,22 +659,22 @@ object CatalogStorage {
         }
     }
 
-    fun setFavorite(context: Context, url: String, favorite: Boolean): List<Product> =
+    suspend fun setFavorite(context: Context, url: String, favorite: Boolean): List<Product> =
         updateAll(context) { product ->
             if (product.url == url) product.copy(isFavorite = favorite) else product
         }
 
-    fun toggleFavorite(context: Context, url: String): List<Product> =
+    suspend fun toggleFavorite(context: Context, url: String): List<Product> =
         updateAll(context) { product ->
             if (product.url == url) product.copy(isFavorite = !product.isFavorite) else product
         }
 
-    fun setArchived(context: Context, url: String, archived: Boolean): List<Product> =
+    suspend fun setArchived(context: Context, url: String, archived: Boolean): List<Product> =
         updateAll(context) { product ->
             if (product.url == url) product.copy(isArchived = archived) else product
         }
 
-    fun toggleArchived(context: Context, url: String): List<Product> =
+    suspend fun toggleArchived(context: Context, url: String): List<Product> =
         updateAll(context) { product ->
             if (product.url == url) product.copy(isArchived = !product.isArchived) else product
         }
@@ -519,7 +683,7 @@ object CatalogStorage {
      * Снимает метку «новинка» только у выбранного товара: он остаётся
      * в каталоге, не архивируется и не удаляется.
      */
-    fun dismissNew(context: Context, url: String): List<Product> =
+    suspend fun dismissNew(context: Context, url: String): List<Product> =
         updateAll(context) { product ->
             if (product.url == url) product.copy(isNew = false) else product
         }
@@ -528,7 +692,7 @@ object CatalogStorage {
      * Массово снимает метку «новинка» у всей подгруппы внутри группы:
      * товары остаются в каталоге, не архивируются и не удаляются.
      */
-    fun dismissSubGroupNew(
+    suspend fun dismissSubGroupNew(
         context: Context,
         groupName: String,
         subGroupName: String
@@ -546,7 +710,7 @@ object CatalogStorage {
      * Ручное назначение группы. При group == null группа пересчитывается
      * автокаталогизатором, подгруппа всегда нормализуется заново.
      */
-    fun setCustomGroup(context: Context, url: String, group: String?): List<Product> =
+    suspend fun setCustomGroup(context: Context, url: String, group: String?): List<Product> =
         updateAll(context) { product ->
             if (product.url != url) {
                 product
@@ -565,7 +729,7 @@ object CatalogStorage {
         }
 
     /** Сброс меток «цена снизилась» после просмотра пользователем. */
-    fun clearPriceDropFlags(context: Context): List<Product> =
+    suspend fun clearPriceDropFlags(context: Context): List<Product> =
         updateAll(context) { product ->
             if (product.priceDropFlag) product.copy(priceDropFlag = false) else product
         }
@@ -582,14 +746,14 @@ object CatalogStorage {
      * уровня внутри parentGroupName. Пустые имена игнорируются,
      * дубликаты не создаются (сравнение без учёта регистра).
      */
-    fun createCustomGroup(
+    suspend fun createCustomGroup(
         context: Context,
         groupName: String,
         parentGroupName: String? = null
-    ): CustomGroupTree.Snapshot {
+    ): CustomGroupTree.Snapshot = mutex.withLock {
         val name = groupName.trim()
         val parent = parentGroupName?.trim()?.takeIf { it.isNotEmpty() }
-        if (name.isEmpty()) return CustomGroupTree.load(context)
+        if (name.isEmpty()) return@withLock CustomGroupTree.load(context)
         val current = CustomGroupTree.load(context)
 
         if (parent == null) {
@@ -604,7 +768,7 @@ object CatalogStorage {
                 hiddenBuiltInGroups = hidden
             )
             CustomGroupTree.save(context, updated)
-            return updated
+            return@withLock updated
         }
 
         val parentNode = current.groups.firstOrNull { it.name.equals(parent, ignoreCase = true) }
@@ -631,7 +795,7 @@ object CatalogStorage {
             )
         }
         CustomGroupTree.save(context, updated)
-        return updated
+        return@withLock updated
     }
 
     /**
@@ -640,11 +804,11 @@ object CatalogStorage {
      * переводятся в архив. У товаров сбрасывается привязка customGroup /
      * customSubCategory, группа пересчитывается автокаталогизатором.
      */
-    fun deleteCustomGroup(
+    suspend fun deleteCustomGroup(
         context: Context,
         groupName: String,
         childName: String? = null
-    ): List<Product> {
+    ): List<Product> = mutex.withLock {
         val target = groupName.trim()
         val child = childName?.trim()?.takeIf { it.isNotEmpty() }
         val tree = CustomGroupTree.load(context)
@@ -678,7 +842,7 @@ object CatalogStorage {
         CustomGroupTree.save(context, updatedTree)
         val builtInHidden = updatedTree.hiddenBuiltInGroups.any { it.equals(target, ignoreCase = true) }
 
-        return updateAll(context) { product ->
+        return@withLock updateAllLocked(context) { product ->
             val inGroup = product.customGroup?.trim()?.equals(target, ignoreCase = true) == true ||
                 product.groupName.trim().equals(target, ignoreCase = true)
             if (!inGroup) {
@@ -704,10 +868,10 @@ object CatalogStorage {
         }
     }
 
-    fun deleteAllCustomGroups(context: Context): List<Product> {
+    suspend fun deleteAllCustomGroups(context: Context): List<Product> = mutex.withLock {
         val tree = CustomGroupTree.load(context)
         CustomGroupTree.save(context, tree.copy(groups = emptyList()))
-        return updateAll(context) { product ->
+        return@withLock updateAllLocked(context) { product ->
             if (product.customGroup == null && product.customSubCategory == null) {
                 product
             } else {
@@ -727,9 +891,9 @@ object CatalogStorage {
      * подкатегории, архив, избранное, скрытые встроенные группы и дерево.
      * Сами товары и история новинок остаются.
      */
-    fun resetAllCatalogSettings(context: Context): List<Product> {
+    suspend fun resetAllCatalogSettings(context: Context): List<Product> = mutex.withLock {
         CustomGroupTree.save(context, CustomGroupTree.Snapshot())
-        return updateAll(context) { product ->
+        return@withLock updateAllLocked(context) { product ->
             val classification = CatalogService.classifier.categorize(product.title)
             product.copy(
                 customGroup = null,
@@ -751,12 +915,12 @@ object CatalogStorage {
      * классификации, а подкатегория сбрасывается.
      * Техническая подгруппа вещества (subGroupName) не меняется.
      */
-    fun assignCustomPath(
+    suspend fun assignCustomPath(
         context: Context,
         url: String,
         groupName: String?,
         subCategoryName: String?
-    ): List<Product> {
+    ): List<Product> = mutex.withLock {
         val manualGroup = groupName?.trim()?.takeIf { it.isNotEmpty() }
         val manualChild = subCategoryName?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -797,7 +961,7 @@ object CatalogStorage {
             }
         }
 
-        return updateAll(context) { product ->
+        return@withLock updateAllLocked(context) { product ->
             if (product.url != url) {
                 product
             } else {
