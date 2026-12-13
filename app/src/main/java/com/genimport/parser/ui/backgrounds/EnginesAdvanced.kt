@@ -448,7 +448,7 @@ internal fun DrawScope.drawPreviewDistributedNetwork(glow: Float) {
     val accent = ArenaDesign.Accent
     val secondary = ArenaDesign.AccentSecondary
     val g = (glow + ArenaDesign.Glow).coerceIn(0f, 1f)
-    drawPackPreviewBase()
+    drawPackBase()
     val links = Path()
     val nodePath = Path()
     var row = 0
@@ -483,7 +483,7 @@ internal fun DrawScope.drawPreviewBuildField(glow: Float) {
     val secondary = ArenaDesign.AccentSecondary
     val border = ArenaDesign.Border
     val g = (glow + ArenaDesign.Glow).coerceIn(0f, 1f)
-    drawPackPreviewBase()
+    drawPackBase()
     val rails = Path()
     val modules = Path()
     var i = 0
